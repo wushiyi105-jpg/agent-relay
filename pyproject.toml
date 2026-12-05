@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-relay"
+version = "0.1.0"
+description = "多智能体分工与交接"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+agent-relay = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
