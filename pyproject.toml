@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "多智能体分工与交接"
 requires-python = ">=3.10"
 dependencies = []
+authors = [{name = "大钊"}]
 
 [project.scripts]
 agent-relay = "app.cli:main"
