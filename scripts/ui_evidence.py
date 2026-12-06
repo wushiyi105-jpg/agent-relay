@@ -104,6 +104,10 @@ def keyboard_flow(page, base: str, out: Path, manifest: list[dict]) -> dict:
         }
     )
     page.keyboard.press("Enter")
+    try:
+        page.wait_for_url("**/jobs/new", timeout=5000)
+    except Exception as exc:
+        raise AssertionError(f"键盘 Enter 未进入新建页：{page.url}") from exc
     page.wait_for_load_state("networkidle")
     if not page.url.endswith("/jobs/new"):
         raise AssertionError("键盘 Enter 未进入新建页")

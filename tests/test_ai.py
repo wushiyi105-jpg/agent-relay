@@ -4,6 +4,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 from app import ai, domain, model
 from app.store import Store
@@ -12,8 +13,8 @@ from app.store import Store
 class SyntheticModel(BaseHTTPRequestHandler):
     calls = 0
     mode = "ok"
-    actions: list[str] = []
-    requests: list[dict] = []
+    actions: ClassVar[list[str]] = []
+    requests: ClassVar[list[dict]] = []
 
     def _json(self, code, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -265,9 +266,11 @@ class AITest(unittest.TestCase):
     def test_unknown_tool_is_rejected(self):
         SyntheticModel.mode = "shell"
         pending = ai.preview(self.store, self.job, "judge")
+        first = ai.confirm(self.store, pending["pending"])
+        self.assertEqual(first["kind"], "pending")
         with self.assertRaises(ai.AIError):
-            ai.confirm(self.store, pending["pending"])
-        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "failed")
+            ai.confirm(self.store, first["pending"])
+        self.assertEqual(self.store.get_pending(first["pending"]["id"])["status"], "failed")
 
     def test_redirect_is_refused(self):
         SyntheticModel.mode = "redirect"
