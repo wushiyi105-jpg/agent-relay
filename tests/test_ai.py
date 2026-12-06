@@ -48,7 +48,7 @@ class SyntheticModel(BaseHTTPRequestHandler):
             elif type(self).mode == "shell" and observations:
                 action = "shell"
                 result = {}
-            elif not observations:
+            elif type(self).mode == "loop" or not observations:
                 action = "read_job"
                 result = {}
             elif task == "observe" and not any(item["tool"] == "read_observed_output" for item in observations):
@@ -158,6 +158,15 @@ class AITest(unittest.TestCase):
         self.assertEqual(run["output"]["model_notes"], ["模型候选解释"])
         self.assertEqual(run["output"]["_meta"]["tools"], ["read_job", "read_observed_output", "finish"])
         self.assertEqual(len(run["output"]["_meta"]["tool_trace"]), 2)
+        first = json.loads(SyntheticModel.requests[0]["messages"][1]["content"])
+        second = json.loads(SyntheticModel.requests[1]["messages"][1]["content"])
+        third = json.loads(SyntheticModel.requests[2]["messages"][1]["content"])
+        self.assertEqual(first["tool_observations"], [])
+        self.assertEqual([item["tool"] for item in second["tool_observations"]], ["read_job"])
+        self.assertEqual(
+            [item["tool"] for item in third["tool_observations"]],
+            ["read_job", "read_observed_output"],
+        )
 
     def test_two_observations_choose_different_next_action(self):
         merged = domain.act(
@@ -271,6 +280,17 @@ class AITest(unittest.TestCase):
         with self.assertRaises(ai.AIError):
             ai.confirm(self.store, first["pending"])
         self.assertEqual(self.store.get_pending(first["pending"]["id"])["status"], "failed")
+
+    def test_loop_is_terminated_at_four_steps(self):
+        SyntheticModel.mode = "loop"
+        outcome = {"kind": "pending", "pending": ai.preview(self.store, self.job, "judge")["pending"]}
+        for _ in range(3):
+            outcome = ai.confirm(self.store, outcome["pending"])
+            self.assertEqual(outcome["kind"], "pending")
+        with self.assertRaises(ai.AIError):
+            ai.confirm(self.store, outcome["pending"])
+        self.assertEqual(self.store.get_pending(outcome["pending"]["id"])["status"], "failed")
+        self.assertEqual(SyntheticModel.calls, 4)
 
     def test_redirect_is_refused(self):
         SyntheticModel.mode = "redirect"

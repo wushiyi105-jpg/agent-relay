@@ -139,6 +139,14 @@ class StoreTest(unittest.TestCase):
             self.store.claim_authorized(pending["id"], pending["job_id"])
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
 
+    def test_tampered_send_digest_is_rejected(self):
+        pending = _pending(self.store, self.job["id"])
+        with self.store._db() as conn:
+            conn.execute("UPDATE ai_pending SET send_digest='tampered' WHERE id=?", (pending["id"],))
+        with self.assertRaises(ValueError):
+            self.store.claim_authorized(pending["id"], pending["job_id"])
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
+
     def test_expired_confirmation_cannot_be_claimed(self):
         pending = _pending(self.store, self.job["id"], ttl=-1)
         with self.assertRaises(ValueError):

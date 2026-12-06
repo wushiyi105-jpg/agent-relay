@@ -183,6 +183,23 @@ def main() -> None:
             capture(page, base, f"/jobs/{job_id}", "11-job-detail-768.png", out, 768, manifest)
             capture(page, base, "/jobs/new", "12-new-job-768.png", out, 768, manifest)
             keyboard = keyboard_flow(page, base, out, manifest)
+            server.STORE.save_settings(
+                {
+                    "mode": "byok",
+                    "base_url": "https://example.test/v1",
+                    "model_name": "synthetic-ui-model",
+                    "timeout_seconds": "10",
+                    "max_output_tokens": "256",
+                    "daily_limit": "5",
+                },
+                api_key="sk-synthetic-ui-only",
+            )
+            status, headers, _ = post(port, f"/ai/{job_id}/judge", {})
+            if status != 303 or "/ai/pending/" not in headers["Location"]:
+                raise AssertionError("pending preview failed")
+            pending_id = headers["Location"].rsplit("/", 1)[-1]
+            capture(page, base, f"/ai/pending/{pending_id}", "14-pending-step-1280.png", out, 1280, manifest)
+            capture(page, base, f"/ai/pending/{pending_id}", "15-pending-step-390.png", out, 390, manifest)
             browser.close()
 
         status, data = get(port, f"/jobs/{job_id}/export")
@@ -218,6 +235,11 @@ def main() -> None:
             "horizontal_overflow": False,
             "tablet_768": True,
             "keyboard_flow": keyboard,
+            "pending_preview": {
+                "id": pending_id,
+                "status": server.STORE.get_pending(pending_id)["status"],
+                "step": server.STORE.get_pending(pending_id)["step"],
+            },
             "mobile_export": {
                 "viewport": "390x900",
                 "status": mobile_status,
