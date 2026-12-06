@@ -15,6 +15,7 @@ class SyntheticModel(BaseHTTPRequestHandler):
     mode = "ok"
     actions: ClassVar[list[str]] = []
     requests: ClassVar[list[dict]] = []
+    paths: ClassVar[list[str]] = []
 
     def _json(self, code, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -29,6 +30,7 @@ class SyntheticModel(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
         type(self).calls += 1
         type(self).requests.append(body)
+        type(self).paths.append(self.path)
         if type(self).mode == "redirect":
             self.send_response(302)
             self.send_header("Location", "http://example.invalid/leak")
@@ -127,6 +129,7 @@ class AITest(unittest.TestCase):
         SyntheticModel.mode = "ok"
         SyntheticModel.actions = []
         SyntheticModel.requests = []
+        SyntheticModel.paths = []
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -148,6 +151,80 @@ class AITest(unittest.TestCase):
         self.assertEqual(turn["step"], 0)
         self.assertEqual(turn["tool_observations"], [])
         self.assertEqual(pending["pending"]["trace"], [])
+
+    def test_preview_uses_consistent_request_and_snapshot(self):
+        pending = ai.preview(self.store, self.job, "judge")
+        record = pending["pending"]
+        request = record["request_json"]
+        config = record["config_snapshot"]
+        self.assertEqual(request["model"], config["model_name"])
+        self.assertEqual(request["base_url"], config["base_url"])
+        self.assertEqual(request["endpoint"], self.base + "/chat/completions")
+        self.assertEqual(request["max_tokens"], config["max_output_tokens"])
+        self.assertEqual(request["timeout"], config["timeout_seconds"])
+        self.assertEqual(record["config_digest"], domain.digest(config))
+        self.assertIn(request["endpoint"], record["preview"])
+        self.assertIn(request["model"], record["preview"])
+
+    def test_used_http_target_matches_confirmed_request(self):
+        pending = ai.preview(self.store, self.job, "judge")
+        request = pending["pending"]["request_json"]
+        ai.confirm(self.store, pending["pending"])
+        sent = SyntheticModel.requests[0]
+        self.assertEqual(SyntheticModel.paths[0], "/v1/chat/completions")
+        self.assertEqual(sent["model"], request["model"])
+        self.assertEqual(sent["messages"], request["messages"])
+        self.assertEqual(sent["max_tokens"], request["max_tokens"])
+
+    def test_config_a_to_b_to_a_invalidates_without_sending(self):
+        pending = ai.preview(self.store, self.job, "judge")
+        original = pending["pending"]["config_snapshot"]
+        self.store.save_settings({"mode": "byok", "model_name": "other"}, api_key="sk-test")
+        self.store.save_settings(
+            {
+                "mode": "byok",
+                "base_url": original["base_url"],
+                "model_name": original["model_name"],
+                "timeout_seconds": str(original["timeout_seconds"]),
+                "max_output_tokens": str(original["max_output_tokens"]),
+                "daily_limit": str(original["daily_limit"]),
+            },
+            api_key="sk-test",
+        )
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, pending["pending"])
+        self.assertEqual(SyntheticModel.calls, 0)
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "stale")
+
+    def test_service_uses_injected_model_port(self):
+        class FakePort:
+            calls = 0
+
+            def complete(self, **kwargs):
+                FakePort.calls += 1
+                if FakePort.calls == 1:
+                    content = json.dumps({"action": "read_job", "arguments": {}, "result": {}})
+                else:
+                    content = json.dumps(
+                        {
+                            "action": "finish",
+                            "arguments": {},
+                            "result": {"verdict": "review", "reason": "ok", "evidence": []},
+                        }
+                    )
+                return model.ModelResult(content=content, input_tokens=1, output_tokens=1, latency_ms=1)
+
+            def probe(self, base_url, api_key, timeout):
+                return None
+
+        service = ai.AIService(self.store, FakePort())
+        pending = service.preview(self.job, "judge")
+        first = service.confirm(pending["pending"])
+        self.assertEqual(first["kind"], "pending")
+        run = service.confirm(first["pending"])
+        self.assertEqual(run["kind"], "run")
+        self.assertEqual(run["run"]["provider"], "byok")
+        self.assertEqual(FakePort.calls, 2)
 
     def test_stepwise_observe_trace_and_tool_choice(self):
         run = self.drive(ai.preview(self.store, self.job, "observe", {"output": "a=done"}))

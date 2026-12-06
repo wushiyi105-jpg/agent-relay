@@ -9,9 +9,16 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import ai, domain
+from .adapters import HttpModelAdapter, SqliteStoreAdapter
 from .store import Store
 
 STORE: Store | None = None
+
+
+def ai_service() -> ai.AIService:
+    if STORE is None:
+        raise ValueError("store not initialized")
+    return ai.AIService(SqliteStoreAdapter(STORE), HttpModelAdapter())
 
 
 def esc(value: Any) -> str:
@@ -278,9 +285,11 @@ def settings_page(error: str = "", saved: bool = False) -> str:
 
 
 def pending_page(pending: dict[str, Any]) -> str:
-    job = STORE.get(pending["job_id"]) if STORE else None
     label = next((item["label"] for item in domain.CAPABILITIES if item["key"] == pending["capability"]), pending["capability"])
     message = json.dumps(pending["messages"], ensure_ascii=False, indent=2)
+    request = pending["request_json"]
+    config = pending["config_snapshot"]
+    job_goal = pending["job_snapshot"].get("goal", pending["job_id"])
     traces = pending.get("trace") or []
     trace_html = "".join(
         f'<div class="trace"><b>第 {esc(item["step"] + 1)} 步 · {esc(item["tool"])}</b>'
@@ -290,8 +299,9 @@ def pending_page(pending: dict[str, Any]) -> str:
     ) or '<p class="muted small">尚未执行工具。</p>'
     next_step = int(pending.get("step", 0)) + 1
     body = f'''<section class="hero"><div><h1>确认「{esc(label)}」第 {next_step}/4 步外发</h1><p>{esc(pending["preview"])}</p></div></section>
-<div class="card"><div class="kv"><b>任务</b><span><a href="/jobs/{esc(pending["job_id"])}">{esc(job["result"]["goal"] if job else pending["job_id"])}</a></span><b>状态</b><span>{badge(pending["status"])}</span><b>步骤</b><span>{next_step} / 4</span><b>过期时间</b><span>{esc(pending["expires_at"])}</span><b>任务摘要</b><span><code>{esc(pending["job_digest"][:24])}…</code></span><b>配置摘要</b><span><code>{esc(pending["config_digest"][:24])}…</code></span><b>发送摘要</b><span><code>{esc(pending["send_digest"][:24])}…</code></span></div>
-<div class="notice warn">确认后只会向模型端点发送这一步；模型只能选择已登记的只读工具。任务、配置、Key 或消息有任何变化，本确认会自动作废。</div>
+<div class="card"><div class="kv"><b>任务</b><span><a href="/jobs/{esc(pending["job_id"])}">{esc(job_goal)}</a></span><b>状态</b><span>{badge(pending["status"])}</span><b>步骤</b><span>{next_step} / 4</span><b>过期时间</b><span>{esc(pending["expires_at"])}</span><b>任务摘要</b><span><code>{esc(pending["job_digest"][:24])}…</code></span><b>配置摘要</b><span><code>{esc(pending["config_digest"][:24])}…</code></span><b>发送摘要</b><span><code>{esc(pending["send_digest"][:24])}…</code></span></div>
+<div class="kv"><b>发送目的地</b><span><code>{esc(request.get("endpoint", ""))}</code></span><b>基础地址</b><span>{esc(request.get("base_url", ""))}</span><b>模型</b><span>{esc(request.get("model", ""))}</span><b>超时 / 最大输出</b><span>{esc(request.get("timeout", ""))} 秒 / {esc(request.get("max_tokens", ""))} tokens</span><b>配置代际</b><span>{esc(config.get("generation", 0))}</span></div>
+<div class="notice warn">确认后只会向上述目的地发送这一步；模型只能选择已登记的只读工具。任务、配置、Key、请求目标或消息有任何变化，本确认会自动作废。</div>
 <h3>已执行工具轨迹</h3>{trace_html}
 <h3>本步完整消息</h3><pre>{esc(message)}</pre>
 <div class="btn-row"><form method="post" action="/ai/pending/{esc(pending["id"])}/confirm"><button class="btn" type="submit">确认发送第 {next_step} 步</button></form><form method="post" action="/ai/pending/{esc(pending["id"])}/cancel"><button class="btn secondary" type="submit">取消</button></form><a class="btn ghost" href="/jobs/{esc(pending["job_id"])}">返回任务</a></div></div>'''
@@ -442,7 +452,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = STORE.get(match.group(1))
                 if not job:
                     raise ValueError("任务不存在")
-                outcome = ai.preview(STORE, job, match.group(2), {"output": form.get("output", "")})
+                outcome = ai_service().preview(job, match.group(2), {"output": form.get("output", "")})
                 if outcome["kind"] == "run":
                     return self._redirect(f"/jobs/{job['id']}?run={outcome['run']['id']}")
                 return self._redirect(f"/ai/pending/{outcome['pending']['id']}")
@@ -454,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = STORE.get(pending["job_id"])
                 if not job:
                     raise ValueError("任务不存在")
-                outcome = ai.confirm(STORE, pending)
+                outcome = ai_service().confirm(pending)
                 if outcome["kind"] == "pending":
                     return self._redirect(f"/ai/pending/{outcome['pending']['id']}")
                 return self._redirect(f"/jobs/{job['id']}?run={outcome['run']['id']}")

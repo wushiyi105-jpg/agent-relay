@@ -6,6 +6,8 @@ import uuid
 from typing import Any
 
 from . import domain, model
+from .adapters import HttpModelAdapter
+from .ports import ModelPort, StorePort
 
 MAX_STEPS = 4
 SYSTEM = (
@@ -139,17 +141,19 @@ def messages_for(
     ]
 
 
-def preview_text(result: dict[str, Any], capability: str, settings: dict[str, Any]) -> str:
+def preview_text(result: dict[str, Any], capability: str, request: dict[str, Any]) -> str:
     label = next(item["label"] for item in domain.CAPABILITIES if item["key"] == capability)
     return (
         f"将把《{result['goal']}》的「{label}」拆成最多 {MAX_STEPS} 个只读步骤，"
-        f"逐步发送给 {settings.get('model_name') or '模型'}。每一步都会单独展示消息，"
-        "确认前不会联网；模型只能读取任务快照或用户回填，不能执行任务。"
+        f"逐步发送到 {request['endpoint']}（基础地址 {request['base_url']}），"
+        f"模型 {request['model']}，超时 {request['timeout']} 秒，最大输出 {request['max_tokens']} tokens。"
+        "每一步都会单独展示完整消息，确认前不会联网；模型只能读取任务快照或用户回填，不能执行任务。"
     )
 
 
 def request_for(settings: dict[str, Any], messages: list[dict[str, str]]) -> dict[str, Any]:
     return {
+        "base_url": settings["base_url"],
         "endpoint": model.endpoint(settings["base_url"]),
         "model": settings["model_name"],
         "messages": messages,
@@ -177,7 +181,9 @@ def preview(store: Any, job: dict[str, Any], capability: str, payload: dict[str,
     if capability not in INSTRUCTIONS:
         raise AIError("未知能力")
     payload = payload or {}
-    settings = store.get_settings()
+    context = store.preview_context(job["id"])
+    job = context["job"]
+    settings = context["settings"]
     if settings["mode"] != "byok":
         return {"kind": "run", "run": run_local(store, job, capability, payload)}
     messages = messages_for(capability, [], 0)
@@ -188,13 +194,13 @@ def preview(store: Any, job: dict[str, Any], capability: str, payload: dict[str,
         capability=capability,
         payload=payload,
         messages=messages,
-        preview=preview_text(job["result"], capability, settings),
+        preview=preview_text(job["result"], capability, request),
         request=request,
         job_digest=job_digest(job["result"]),
-        config_digest=store.config_digest(),
+        config_digest=context["config_digest"],
         send_digest=send_digest(messages),
         job_snapshot=snapshot(job["result"]),
-        config_snapshot=store.config_snapshot(),
+        config_snapshot=context["config_snapshot"],
         session_id=session_id,
         step=0,
         trace=[],
@@ -296,7 +302,7 @@ def _trace_entry(step: int, action: str, observation: dict[str, Any]) -> dict[st
     }
 
 
-def confirm(store: Any, pending: dict[str, Any]) -> dict[str, Any]:
+def confirm(store: StorePort, pending: dict[str, Any], model_port: ModelPort | None = None) -> dict[str, Any]:
     claimed = store.claim_authorized(pending["id"], pending["job_id"])
     settings = claimed["settings"]
     job = claimed["job"]
@@ -304,8 +310,9 @@ def confirm(store: Any, pending: dict[str, Any]) -> dict[str, Any]:
     token = claimed["claim_token"]
     trace = list(pending.get("trace") or [])
     step = int(pending.get("step", 0))
+    port = model_port or HttpModelAdapter()
     try:
-        response = model.complete(
+        response = port.complete(
             base_url=settings["base_url"],
             api_key=settings["_api_key"],
             model=settings["model_name"],
@@ -352,6 +359,7 @@ def confirm(store: Any, pending: dict[str, Any]) -> dict[str, Any]:
         trace.append(_trace_entry(step, action, observation))
         next_step = step + 1
         messages = messages_for(pending["capability"], [item["result"] for item in trace], next_step)
+        next_request = request_for(settings, messages)
         next_pending = store.complete_step(
             pending["id"],
             token,
@@ -360,10 +368,11 @@ def confirm(store: Any, pending: dict[str, Any]) -> dict[str, Any]:
                 "payload": pending["payload"],
                 "messages": messages,
                 "preview": (
-                    f"第 {next_step + 1}/{MAX_STEPS} 步：已执行只读工具 {action}，"
-                    "确认后再发送下一步；模型仍不能执行任务。"
+                    f"第 {next_step + 1}/{MAX_STEPS} 步：已执行只读工具 {action}。"
+                    f"目的地 {next_request['endpoint']}，模型 {next_request['model']}，"
+                    f"超时 {next_request['timeout']} 秒；确认后再发送下一步，模型仍不能执行任务。"
                 ),
-                "request": request_for(settings, messages),
+                "request": next_request,
                 "send_digest": send_digest(messages),
                 "job_snapshot": snapshot(job["result"]),
                 "config_snapshot": pending["config_snapshot"],
@@ -376,3 +385,30 @@ def confirm(store: Any, pending: dict[str, Any]) -> dict[str, Any]:
     except (model.ModelError, AIError, ValueError) as exc:
         store.fail_pending(pending["id"], token, str(exc))
         raise
+
+
+class AIService:
+    """Application service with injected storage and model ports."""
+
+    def __init__(self, store: StorePort, model_port: ModelPort | None = None):
+        self.store = store
+        self.model_port = model_port or HttpModelAdapter()
+
+    def preview(
+        self,
+        job: dict[str, Any],
+        capability: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return preview(self.store, job, capability, payload)
+
+    def confirm(self, pending: dict[str, Any]) -> dict[str, Any]:
+        return confirm(self.store, pending, self.model_port)
+
+    def run_local(
+        self,
+        job: dict[str, Any],
+        capability: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return run_local(self.store, job, capability, payload)

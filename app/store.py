@@ -56,12 +56,20 @@ def _settings_from_raw(raw: dict[str, str], key_path: Path) -> dict[str, Any]:
             values[key] = raw[key]
     for key in ("timeout_seconds", "max_output_tokens", "daily_limit"):
         values[key] = int(values[key])
+    values["config_generation"] = int(raw.get("config_generation", "0") or 0)
     ciphertext = raw.get("api_key_ciphertext", "")
     api_key = security.decrypt_secret(ciphertext, key_path) if ciphertext else ""
     values["api_key_saved"] = bool(ciphertext)
     values["api_key_fingerprint"] = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12] if api_key else ""
     values["_api_key"] = api_key
     return values
+
+
+def _endpoint(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + "/chat/completions"
 
 
 def _config_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
@@ -73,6 +81,7 @@ def _config_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
         "max_output_tokens": settings["max_output_tokens"],
         "daily_limit": settings["daily_limit"],
         "key_fingerprint": settings["api_key_fingerprint"],
+        "generation": settings["config_generation"],
     }
 
 
@@ -185,9 +194,6 @@ class Store:
         daily_limit = _as_int(values.get("daily_limit", 20), "每日请求上限", 1, 200)
         if mode == "byok" and not model_name:
             raise ValueError("BYOK 模式必须填写模型名")
-        existing_key = bool(self._settings_raw().get("api_key_ciphertext", ""))
-        if mode == "byok" and (clear_key or not (existing_key or api_key.strip())):
-            raise ValueError("BYOK 模式需要保存 API Key")
 
         updates: dict[str, str] = {
             "mode": mode,
@@ -202,6 +208,13 @@ class Store:
         elif api_key.strip():
             updates["api_key_ciphertext"] = security.encrypt_secret(api_key.strip(), self.key_path)
         with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM settings")}
+            existing_key = bool(current.get("api_key_ciphertext", ""))
+            if mode == "byok" and (clear_key or not (existing_key or api_key.strip())):
+                raise ValueError("BYOK 模式需要保存 API Key")
+            generation = int(current.get("config_generation", "0") or 0) + 1
+            updates["config_generation"] = str(generation)
             for key, value in updates.items():
                 conn.execute(
                     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
@@ -221,6 +234,33 @@ class Store:
 
     def config_digest(self) -> str:
         return _digest(self.config_snapshot())
+
+    def preview_context(self, job_id: str) -> dict[str, Any]:
+        """Read job and settings in one SQLite snapshot for preview construction."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN")
+            job_row = conn.execute("SELECT * FROM records WHERE id = ?", (job_id,)).fetchone()
+            if not job_row:
+                raise ValueError("任务不存在")
+            settings = _settings_from_raw(
+                {item["key"]: item["value"] for item in conn.execute("SELECT key, value FROM settings")},
+                self.key_path,
+            )
+            job = _public(job_row)
+            config = _config_snapshot(settings)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return {
+            "job": job,
+            "settings": settings,
+            "config_snapshot": config,
+            "config_digest": _digest(config),
+        }
 
     def key_fingerprint(self) -> str:
         return self.config_snapshot()["key_fingerprint"]
@@ -409,18 +449,28 @@ class Store:
             request_json = json.loads(row["request_json"])
             current_send_digest = _digest(messages)
             request_messages_ok = _digest(request_json.get("messages", [])) == current_send_digest
+            expected_request = {
+                "base_url": settings["base_url"],
+                "endpoint": _endpoint(settings["base_url"]),
+                "model": settings["model_name"],
+                "messages": messages,
+                "max_tokens": int(settings["max_output_tokens"]),
+                "timeout": int(settings["timeout_seconds"]),
+            }
+            request_ok = request_json == expected_request
             if (
                 row["job_digest"] != current_job_digest
                 or row["config_digest"] != current_config_digest
                 or row["send_digest"] != current_send_digest
                 or not request_messages_ok
+                or not request_ok
             ):
                 conn.execute(
                     "UPDATE ai_pending SET status='stale', error=?, finished_at=? WHERE id=?",
-                    ("任务、配置、Key 或发送内容在确认前发生变化", _now(), rid),
+                    ("任务、配置、Key、请求目标或发送内容在确认前发生变化", _now(), rid),
                 )
                 conn.commit()
-                raise ValueError("任务、配置、Key 或发送内容已变化，原确认作废")
+                raise ValueError("任务、配置、Key、请求目标或发送内容已变化，原确认作废")
 
             today = datetime.now(timezone.utc).date().isoformat()
             count = conn.execute(

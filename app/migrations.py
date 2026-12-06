@@ -8,7 +8,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 3
+LATEST = 4
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
@@ -119,6 +119,12 @@ def migrate(conn: sqlite3.Connection) -> int:
             "ON ai_pending(session_id, step)"
         )
         _record(conn, 3)
+    if 4 not in applied:
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('config_generation', '0', ?)",
+            (_now(),),
+        )
+        _record(conn, 4)
     return LATEST
 
 

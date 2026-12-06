@@ -7,6 +7,7 @@
 - Check current job, settings, key fingerprint and stored messages inside `BEGIN IMMEDIATE` before issuing a claim token.
 - Add conditional tool-step advance and atomic run/terminal commit; late, duplicate or cancelled results cannot overwrite a newer state.
 - Add schema 3 migration for `session_id`, `step`, `trace`, `claim_token` and `parent_id`.
+- Add schema 4 monotonic `config_generation`, one-snapshot preview construction, full request-target binding, explicit ports/`AIService` boundary, and keyboard form/confirm/merge/export evidence.
 - Add 768px, keyboard-focus and mobile-export UI evidence.
 
 ## 0.2.0

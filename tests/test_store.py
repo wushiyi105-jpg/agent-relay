@@ -16,18 +16,27 @@ def _job(store, goal="竞品分析"):
 
 def _pending(store, job_id, ttl=600):
     messages = [{"role": "user", "content": "hello"}]
+    config = store.config_snapshot()
+    request = {
+        "base_url": config["base_url"],
+        "endpoint": config["base_url"].rstrip("/") + "/chat/completions",
+        "model": config["model_name"],
+        "messages": messages,
+        "max_tokens": int(config["max_output_tokens"]),
+        "timeout": int(config["timeout_seconds"]),
+    }
     return store.create_pending(
         job_id=job_id,
         capability="judge",
         payload={},
         messages=messages,
         preview="preview",
-        request={"model": "test-model", "messages": messages},
+        request=request,
         job_digest=domain.digest(store.get(job_id)["result"]),
         config_digest=store.config_digest(),
         send_digest=domain.digest(messages),
         job_snapshot={"goal": "g"},
-        config_snapshot=store.config_snapshot(),
+        config_snapshot=config,
         ttl_seconds=ttl,
     )
 
@@ -51,7 +60,7 @@ class StoreTest(unittest.TestCase):
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             record_columns = {row[1] for row in conn.execute("PRAGMA table_info(records)")}
             pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_pending)")}
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
         self.assertIn("updated_at", record_columns)
         self.assertTrue(
             {
@@ -85,7 +94,7 @@ class StoreTest(unittest.TestCase):
         store = Store(legacy)
         with store._db() as conn:
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
         self.assertEqual(store.get("old")["id"], "old")
 
     def test_settings_encrypt_key_and_never_return_plaintext(self):
@@ -107,6 +116,36 @@ class StoreTest(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.store.save_settings({"mode": "byok", "model_name": "one"}, api_key="new-key")
         self.assertNotEqual(second, self.store.config_digest())
+
+    def test_preview_context_returns_one_generation(self):
+        context = self.store.preview_context(self.job["id"])
+        self.assertEqual(context["job"]["id"], self.job["id"])
+        self.assertEqual(context["config_snapshot"]["model_name"], "m")
+        self.assertEqual(
+            context["config_digest"],
+            domain.digest(context["config_snapshot"]),
+        )
+        self.assertGreaterEqual(context["config_snapshot"]["generation"], 1)
+
+    def test_config_aba_is_detected_by_generation(self):
+        pending = _pending(self.store, self.job["id"])
+        original = self.store.config_snapshot()
+        self.store.save_settings({"mode": "byok", "model_name": "other"}, api_key="sk-test-secret")
+        self.store.save_settings(
+            {
+                "mode": "byok",
+                "base_url": original["base_url"],
+                "model_name": original["model_name"],
+                "timeout_seconds": str(original["timeout_seconds"]),
+                "max_output_tokens": str(original["max_output_tokens"]),
+                "daily_limit": str(original["daily_limit"]),
+            },
+            api_key="sk-test-secret",
+        )
+        self.assertNotEqual(self.store.config_snapshot()["generation"], original["generation"])
+        with self.assertRaises(ValueError):
+            self.store.claim_authorized(pending["id"], pending["job_id"])
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
 
     def test_claim_authorized_binds_current_job_config_and_budget_once(self):
         self.store.save_settings(
@@ -143,6 +182,16 @@ class StoreTest(unittest.TestCase):
         pending = _pending(self.store, self.job["id"])
         with self.store._db() as conn:
             conn.execute("UPDATE ai_pending SET send_digest='tampered' WHERE id=?", (pending["id"],))
+        with self.assertRaises(ValueError):
+            self.store.claim_authorized(pending["id"], pending["job_id"])
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
+
+    def test_tampered_request_target_is_rejected(self):
+        pending = _pending(self.store, self.job["id"])
+        with self.store._db() as conn:
+            request = json.loads(conn.execute("SELECT request_json FROM ai_pending WHERE id=?", (pending["id"],)).fetchone()[0])
+            request["endpoint"] = "https://evil.example/v1/chat/completions"
+            conn.execute("UPDATE ai_pending SET request_json=? WHERE id=?", (json.dumps(request), pending["id"]))
         with self.assertRaises(ValueError):
             self.store.claim_authorized(pending["id"], pending["job_id"])
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
