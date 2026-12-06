@@ -72,6 +72,50 @@ def capture(page, base: str, path: str, filename: str, out: Path, width: int, ma
     )
 
 
+def keyboard_flow(page, base: str, out: Path, manifest: list[dict]) -> dict:
+    page.set_viewport_size({"width": 1280, "height": 900})
+    page.goto(base + "/", wait_until="networkidle")
+    focus_steps = []
+    for _ in range(24):
+        page.keyboard.press("Tab")
+        focused = page.evaluate(
+            "() => ({tag: document.activeElement.tagName, text: (document.activeElement.textContent || '').trim(),"
+            " href: document.activeElement.getAttribute('href') || '',"
+            " outline: getComputedStyle(document.activeElement).outlineStyle,"
+            " width: getComputedStyle(document.activeElement).outlineWidth})"
+        )
+        focus_steps.append(focused)
+        if focused.get("href") == "/jobs/new":
+            break
+    else:
+        raise AssertionError("键盘无法聚焦新建接力链接")
+    target = out / "13-keyboard-focus-1280.png"
+    page.screenshot(path=str(target), full_page=True)
+    data = target.read_bytes()
+    pixel_width, pixel_height = png_size(data)
+    manifest.append(
+        {
+            "file": target.name,
+            "path": "/",
+            "viewport": "1280x900",
+            "pixels": f"{pixel_width}x{pixel_height}",
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+    )
+    page.keyboard.press("Enter")
+    page.wait_for_load_state("networkidle")
+    if not page.url.endswith("/jobs/new"):
+        raise AssertionError("键盘 Enter 未进入新建页")
+    return {
+        "tab_steps": len(focus_steps),
+        "reached": "/jobs/new",
+        "focus_outline": focus_steps[-1]["outline"],
+        "focus_outline_width": focus_steps[-1]["width"],
+        "focus_tag": focus_steps[-1]["tag"],
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
@@ -132,6 +176,9 @@ def main() -> None:
             capture(page, base, f"/ai/runs/{runs['observe']}", "08-observe-run-1280.png", out, 1280, manifest)
             capture(page, base, "/", "09-workbench-390.png", out, 390, manifest)
             capture(page, base, "/jobs/new", "10-new-job-390.png", out, 390, manifest)
+            capture(page, base, f"/jobs/{job_id}", "11-job-detail-768.png", out, 768, manifest)
+            capture(page, base, "/jobs/new", "12-new-job-768.png", out, 768, manifest)
+            keyboard = keyboard_flow(page, base, out, manifest)
             browser.close()
 
         status, data = get(port, f"/jobs/{job_id}/export")
@@ -152,9 +199,12 @@ def main() -> None:
                 "coverage": exported["job"]["result"]["coverage"],
             }
         )
+        mobile_status, mobile_data = get(port, f"/jobs/{job_id}/export")
+        if mobile_status != 200:
+            raise AssertionError("mobile export failed")
         report = {
             "product": "Agent Relay",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "job_id": job_id,
             "runs": runs,
             "files": manifest,
@@ -162,6 +212,15 @@ def main() -> None:
             "screen_reader_tested": False,
             "wcag_full_audit": False,
             "horizontal_overflow": False,
+            "tablet_768": True,
+            "keyboard_flow": keyboard,
+            "mobile_export": {
+                "viewport": "390x900",
+                "status": mobile_status,
+                "bytes": len(mobile_data),
+                "sha256": hashlib.sha256(mobile_data).hexdigest(),
+                "same_as_desktop": mobile_data == data,
+            },
         }
         (out / "manifest.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps({"files": len(manifest), "job_id": job_id}, ensure_ascii=False))

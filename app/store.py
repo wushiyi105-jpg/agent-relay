@@ -49,6 +49,33 @@ def _public(row: sqlite3.Row) -> dict[str, Any]:
     return data
 
 
+def _settings_from_raw(raw: dict[str, str], key_path: Path) -> dict[str, Any]:
+    values: dict[str, Any] = dict(DEFAULT_SETTINGS)
+    for key in DEFAULT_SETTINGS:
+        if key in raw:
+            values[key] = raw[key]
+    for key in ("timeout_seconds", "max_output_tokens", "daily_limit"):
+        values[key] = int(values[key])
+    ciphertext = raw.get("api_key_ciphertext", "")
+    api_key = security.decrypt_secret(ciphertext, key_path) if ciphertext else ""
+    values["api_key_saved"] = bool(ciphertext)
+    values["api_key_fingerprint"] = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12] if api_key else ""
+    values["_api_key"] = api_key
+    return values
+
+
+def _config_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "mode": settings["mode"],
+        "base_url": settings["base_url"],
+        "model_name": settings["model_name"],
+        "timeout_seconds": settings["timeout_seconds"],
+        "max_output_tokens": settings["max_output_tokens"],
+        "daily_limit": settings["daily_limit"],
+        "key_fingerprint": settings["api_key_fingerprint"],
+    }
+
+
 class Store:
     def __init__(self, path: str | Path | None = None):
         configured = path or os.environ.get("APP_DB", "data/app.db")
@@ -133,18 +160,8 @@ class Store:
         return {row["key"]: row["value"] for row in rows}
 
     def get_settings(self) -> dict[str, Any]:
-        raw = self._settings_raw()
-        values: dict[str, Any] = dict(DEFAULT_SETTINGS)
-        for key in DEFAULT_SETTINGS:
-            if key in raw:
-                values[key] = raw[key]
-        for key in ("timeout_seconds", "max_output_tokens", "daily_limit"):
-            values[key] = int(values[key])
-        ciphertext = raw.get("api_key_ciphertext", "")
-        values["api_key_saved"] = bool(ciphertext)
-        values["api_key_fingerprint"] = (
-            hashlib.sha256(self.get_api_key().encode("utf-8")).hexdigest()[:12] if ciphertext else ""
-        )
+        values = _settings_from_raw(self._settings_raw(), self.key_path)
+        values.pop("_api_key", None)
         return values
 
     def save_settings(
@@ -200,22 +217,13 @@ class Store:
         return security.decrypt_secret(ciphertext, self.key_path) if ciphertext else ""
 
     def config_snapshot(self) -> dict[str, Any]:
-        settings = self.get_settings()
-        return {
-            "mode": settings["mode"],
-            "base_url": settings["base_url"],
-            "model_name": settings["model_name"],
-            "timeout_seconds": settings["timeout_seconds"],
-            "max_output_tokens": settings["max_output_tokens"],
-            "daily_limit": settings["daily_limit"],
-            "key_fingerprint": settings["api_key_fingerprint"],
-        }
+        return _config_snapshot(_settings_from_raw(self._settings_raw(), self.key_path))
 
     def config_digest(self) -> str:
         return _digest(self.config_snapshot())
 
     def key_fingerprint(self) -> str:
-        return self.get_settings()["api_key_fingerprint"]
+        return self.config_snapshot()["key_fingerprint"]
 
     def remote_attempts_today(self) -> int:
         today = datetime.now(timezone.utc).date().isoformat()
@@ -228,6 +236,61 @@ class Store:
         return int(row["count"] if row else 0)
 
     # ---- pending confirmations -------------------------------------------
+    def _insert_pending(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        job_id: str,
+        capability: str,
+        payload: dict[str, Any],
+        messages: list[dict[str, str]],
+        preview: str,
+        request: dict[str, Any],
+        job_digest: str,
+        config_digest: str,
+        send_digest: str,
+        job_snapshot: dict[str, Any],
+        config_snapshot: dict[str, Any],
+        session_id: str,
+        step: int,
+        trace: list[dict[str, Any]],
+        parent_id: str,
+        ttl_seconds: int = 600,
+    ) -> str:
+        rid = uuid.uuid4().hex[:12]
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=ttl_seconds)
+        conn.execute(
+            "INSERT INTO ai_pending ("
+            "id, job_id, capability, payload, messages, preview, request_json, provider, model, "
+            "status, error, created_at, expires_at, job_digest, config_digest, send_digest, "
+            "job_snapshot, config_snapshot, attempted_at, session_id, step, trace, claim_token, parent_id"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '', ?)",
+            (
+                rid,
+                job_id,
+                capability,
+                json.dumps(payload, ensure_ascii=False),
+                json.dumps(messages, ensure_ascii=False),
+                preview,
+                json.dumps(request, ensure_ascii=False),
+                "byok",
+                request["model"],
+                now.isoformat(timespec="seconds"),
+                expires.isoformat(timespec="seconds"),
+                job_digest,
+                config_digest,
+                send_digest,
+                json.dumps(job_snapshot, ensure_ascii=False),
+                json.dumps(config_snapshot, ensure_ascii=False),
+                session_id,
+                int(step),
+                json.dumps(trace, ensure_ascii=False),
+                parent_id,
+            ),
+        )
+        return rid
+
     def create_pending(
         self,
         *,
@@ -242,36 +305,31 @@ class Store:
         send_digest: str,
         job_snapshot: dict[str, Any],
         config_snapshot: dict[str, Any],
+        session_id: str = "",
+        step: int = 0,
+        trace: list[dict[str, Any]] | None = None,
+        parent_id: str = "",
         ttl_seconds: int = 600,
     ) -> dict[str, Any]:
-        rid = uuid.uuid4().hex[:12]
-        now = datetime.now(timezone.utc)
-        expires = now + timedelta(seconds=ttl_seconds)
         with self._db() as conn:
-            conn.execute(
-                "INSERT INTO ai_pending ("
-                "id, job_id, capability, payload, messages, preview, request_json, provider, model, "
-                "status, error, created_at, expires_at, job_digest, config_digest, send_digest, "
-                "job_snapshot, config_snapshot, attempted_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?, ?, ?, NULL)",
-                (
-                    rid,
-                    job_id,
-                    capability,
-                    json.dumps(payload, ensure_ascii=False),
-                    json.dumps(messages, ensure_ascii=False),
-                    preview,
-                    json.dumps(request, ensure_ascii=False),
-                    "byok",
-                    request["model"],
-                    now.isoformat(timespec="seconds"),
-                    expires.isoformat(timespec="seconds"),
-                    job_digest,
-                    config_digest,
-                    send_digest,
-                    json.dumps(job_snapshot, ensure_ascii=False),
-                    json.dumps(config_snapshot, ensure_ascii=False),
-                ),
+            rid = self._insert_pending(
+                conn,
+                job_id=job_id,
+                capability=capability,
+                payload=payload,
+                messages=messages,
+                preview=preview,
+                request=request,
+                job_digest=job_digest,
+                config_digest=config_digest,
+                send_digest=send_digest,
+                job_snapshot=job_snapshot,
+                config_snapshot=config_snapshot,
+                session_id=session_id,
+                step=step,
+                trace=trace or [],
+                parent_id=parent_id,
+                ttl_seconds=ttl_seconds,
             )
             conn.commit()
         return self.get_pending(rid, job_id)
@@ -287,23 +345,33 @@ class Store:
         if not row:
             return None
         data = dict(row)
-        for field in ("payload", "messages", "request_json", "job_snapshot", "config_snapshot"):
+        for field in ("payload", "messages", "request_json", "job_snapshot", "config_snapshot", "trace"):
             data[field] = json.loads(data[field])
+        data["step"] = int(data["step"])
         return data
 
-    def claim_pending(
-        self,
-        rid: str,
-        job_id: str,
-        daily_limit: int,
-        *,
-        job_digest: str,
-        config_digest: str,
-        send_digest: str,
-    ) -> dict[str, Any]:
+    def _recover_running(self, conn: sqlite3.Connection, max_age_seconds: int = 120) -> None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max_age_seconds)).isoformat(timespec="seconds")
+        conn.execute(
+            "UPDATE ai_pending SET status='failed', error=?, finished_at=? "
+            "WHERE status='running' AND started_at IS NOT NULL AND started_at < ?",
+            ("执行超过租约，已释放；结果不会被自动重放", _now(), cutoff),
+        )
+
+    def recover_running(self, max_age_seconds: int = 120) -> int:
+        with self._db() as conn:
+            self._recover_running(conn, max_age_seconds)
+            cursor = conn.execute("SELECT changes() AS count")
+            count = int(cursor.fetchone()["count"])
+            conn.commit()
+        return count
+
+    def claim_authorized(self, rid: str, job_id: str) -> dict[str, Any]:
+        """Atomically bind current job, config, key and message before one send."""
         conn = self._conn()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._recover_running(conn)
             row = conn.execute(
                 "SELECT * FROM ai_pending WHERE id = ? AND job_id = ?", (rid, job_id)
             ).fetchone()
@@ -318,29 +386,121 @@ class Store:
                 )
                 conn.commit()
                 raise ValueError("待确认请求已过期，请重新生成")
+
+            job_row = conn.execute("SELECT * FROM records WHERE id = ?", (job_id,)).fetchone()
+            if not job_row:
+                conn.execute(
+                    "UPDATE ai_pending SET status='stale', error=?, finished_at=? WHERE id=?",
+                    ("任务已不存在", _now(), rid),
+                )
+                conn.commit()
+                raise ValueError("任务已不存在，原确认作废")
+            job = _public(job_row)
+            current_job_digest = _digest(job["result"])
+
+            settings = _settings_from_raw(
+                {item["key"]: item["value"] for item in conn.execute("SELECT key, value FROM settings")},
+                self.key_path,
+            )
+            config = _config_snapshot(settings)
+            current_config_digest = _digest(config)
+
+            messages = json.loads(row["messages"])
+            request_json = json.loads(row["request_json"])
+            current_send_digest = _digest(messages)
+            request_messages_ok = _digest(request_json.get("messages", [])) == current_send_digest
             if (
-                row["job_digest"] != job_digest
-                or row["config_digest"] != config_digest
-                or row["send_digest"] != send_digest
+                row["job_digest"] != current_job_digest
+                or row["config_digest"] != current_config_digest
+                or row["send_digest"] != current_send_digest
+                or not request_messages_ok
             ):
                 conn.execute(
                     "UPDATE ai_pending SET status='stale', error=?, finished_at=? WHERE id=?",
-                    ("任务、配置或发送内容在确认前发生变化", _now(), rid),
+                    ("任务、配置、Key 或发送内容在确认前发生变化", _now(), rid),
                 )
                 conn.commit()
-                raise ValueError("任务、配置或发送内容已变化，原确认作废")
+                raise ValueError("任务、配置、Key 或发送内容已变化，原确认作废")
+
             today = datetime.now(timezone.utc).date().isoformat()
             count = conn.execute(
                 "SELECT COUNT(*) AS count FROM ai_pending "
                 "WHERE provider='byok' AND attempted_at IS NOT NULL AND substr(attempted_at,1,10)=?",
                 (today,),
             ).fetchone()["count"]
-            if int(count) >= daily_limit:
+            if int(count) >= int(settings["daily_limit"]):
                 raise ValueError("今日 BYOK 请求次数已达上限")
+
+            token = uuid.uuid4().hex
             now = _now()
+            cursor = conn.execute(
+                "UPDATE ai_pending SET status='running', started_at=?, attempted_at=?, claim_token=? "
+                "WHERE id=? AND status='pending'",
+                (now, now, token, rid),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("待确认请求已被其他请求领取")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        pending = self.get_pending(rid, job_id)
+        if not pending:
+            raise ValueError("待确认请求不存在")
+        return {
+            "pending": pending,
+            "job": job,
+            "settings": settings,
+            "job_digest": current_job_digest,
+            "config_digest": current_config_digest,
+            "claim_token": token,
+        }
+
+    def complete_step(
+        self,
+        rid: str,
+        token: str,
+        expected_job_digest: str,
+        *,
+        next_pending: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Close one tool step and insert the next confirmation in one transaction."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM ai_pending WHERE id = ?", (rid,)).fetchone()
+            if not row or row["status"] != "running" or row["claim_token"] != token:
+                raise ValueError("领取令牌已失效，不能提交工具步骤")
+            job_row = conn.execute("SELECT result FROM records WHERE id = ?", (row["job_id"],)).fetchone()
+            current_job_digest = _digest(json.loads(job_row["result"])) if job_row else ""
+            if not job_row or current_job_digest != expected_job_digest or current_job_digest != row["job_digest"]:
+                raise ValueError("任务在模型调用期间已变化，工具步骤作废")
             conn.execute(
-                "UPDATE ai_pending SET status='running', started_at=?, attempted_at=? WHERE id=?",
-                (now, now, rid),
+                "UPDATE ai_pending SET status='completed', finished_at=? "
+                "WHERE id=? AND status='running' AND claim_token=?",
+                (_now(), rid, token),
+            )
+            new_id = self._insert_pending(
+                conn,
+                job_id=row["job_id"],
+                capability=row["capability"],
+                payload=next_pending["payload"],
+                messages=next_pending["messages"],
+                preview=next_pending["preview"],
+                request=next_pending["request"],
+                job_digest=row["job_digest"],
+                config_digest=row["config_digest"],
+                send_digest=next_pending["send_digest"],
+                job_snapshot=next_pending["job_snapshot"],
+                config_snapshot=next_pending["config_snapshot"],
+                session_id=next_pending["session_id"],
+                step=next_pending["step"],
+                trace=next_pending["trace"],
+                parent_id=rid,
+                ttl_seconds=next_pending.get("ttl_seconds", 600),
             )
             conn.commit()
         except Exception:
@@ -348,26 +508,75 @@ class Store:
             raise
         finally:
             conn.close()
-        pending = self.get_pending(rid, job_id)
-        if not pending:
-            raise ValueError("待确认请求不存在")
-        return pending
+        return self.get_pending(new_id, row["job_id"])
 
-    def complete_pending(self, rid: str) -> None:
-        with self._db() as conn:
+    def complete_pending_with_run(
+        self,
+        rid: str,
+        token: str,
+        expected_job_digest: str,
+        *,
+        capability: str,
+        payload: dict[str, Any],
+        output: dict[str, Any],
+        model_name: str,
+        latency_ms: int,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> dict[str, Any]:
+        """Atomically save the run and close the confirmed send with its claim token."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM ai_pending WHERE id = ?", (rid,)).fetchone()
+            if not row or row["status"] != "running" or row["claim_token"] != token:
+                raise ValueError("领取令牌已失效，不能提交结果")
+            job_row = conn.execute("SELECT result FROM records WHERE id = ?", (row["job_id"],)).fetchone()
+            current_job_digest = _digest(json.loads(job_row["result"])) if job_row else ""
+            if not job_row or current_job_digest != expected_job_digest or current_job_digest != row["job_digest"]:
+                raise ValueError("任务在模型调用期间已变化，迟到的结果不能写入")
+            run_id = uuid.uuid4().hex[:12]
             conn.execute(
-                "UPDATE ai_pending SET status='completed', finished_at=? WHERE id=?",
-                (_now(), rid),
+                "INSERT INTO ai_runs (id, job_id, capability, input, output, provider, model, "
+                "latency_ms, input_tokens, output_tokens, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'byok', ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    row["job_id"],
+                    capability,
+                    json.dumps(payload, ensure_ascii=False),
+                    json.dumps(output, ensure_ascii=False),
+                    model_name,
+                    max(0, latency_ms),
+                    max(0, input_tokens),
+                    max(0, output_tokens),
+                    _now(),
+                ),
+            )
+            cursor = conn.execute(
+                "UPDATE ai_pending SET status='completed', finished_at=? "
+                "WHERE id=? AND status='running' AND claim_token=?",
+                (_now(), rid, token),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("领取令牌已失效，不能提交结果")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return self.get_run(run_id)
+
+    def fail_pending(self, rid: str, token: str, error: str) -> bool:
+        with self._db() as conn:
+            cursor = conn.execute(
+                "UPDATE ai_pending SET status='failed', error=?, finished_at=? "
+                "WHERE id=? AND status='running' AND claim_token=?",
+                (error[:1000], _now(), rid, token),
             )
             conn.commit()
-
-    def fail_pending(self, rid: str, error: str) -> None:
-        with self._db() as conn:
-            conn.execute(
-                "UPDATE ai_pending SET status='failed', error=?, finished_at=? WHERE id=?",
-                (error[:1000], _now(), rid),
-            )
-            conn.commit()
+            return cursor.rowcount == 1
 
     def cancel_pending(self, rid: str, job_id: str) -> bool:
         with self._db() as conn:

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- Replace the one-shot tool payload with a bounded 4-step loop: the model chooses `read_job`, `read_observed_output` or `finish`.
+- Require a separate full-message confirmation for every model step; reject unknown tools, arguments and `finish` before `read_job`.
+- Check current job, settings, key fingerprint and stored messages inside `BEGIN IMMEDIATE` before issuing a claim token.
+- Add conditional tool-step advance and atomic run/terminal commit; late, duplicate or cancelled results cannot overwrite a newer state.
+- Add schema 3 migration for `session_id`, `step`, `trace`, `claim_token` and `parent_id`.
+- Add 768px, keyboard-focus and mobile-export UI evidence.
+
 ## 0.2.0
 
 - Add dedicated workbench, new job, detail, audit, settings, pending confirmation and run detail pages.

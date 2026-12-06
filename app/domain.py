@@ -7,7 +7,7 @@ from typing import Any
 
 TITLE = "Agent Relay"
 TAGLINE = "把目标拆成角色任务，按技能路由，记录每一次交接与合并覆盖率。"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 KIND = "relay_job"
 CAPABILITIES = [
     {"key": "judge", "label": "判断", "hint": "判断交接链是否可进入执行"},

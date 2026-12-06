@@ -59,7 +59,7 @@ class ServerTest(unittest.TestCase):
     def test_health_and_pages(self):
         status, _, raw = self.request("GET", "/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(raw)["schema"], 2)
+        self.assertEqual(json.loads(raw)["schema"], 3)
         status, _, raw = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("把一次多智能体协作说清楚", raw)

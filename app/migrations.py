@@ -8,7 +8,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 2
+LATEST = 3
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
@@ -67,6 +67,14 @@ PENDING_BIND_COLUMNS = (
     ("attempted_at", "TEXT"),
 )
 
+PENDING_STEP_COLUMNS = (
+    ("session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("step", "INTEGER NOT NULL DEFAULT 0"),
+    ("trace", "TEXT NOT NULL DEFAULT '[]'"),
+    ("claim_token", "TEXT NOT NULL DEFAULT ''"),
+    ("parent_id", "TEXT NOT NULL DEFAULT ''"),
+)
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -103,6 +111,14 @@ def migrate(conn: sqlite3.Connection) -> int:
             "ON ai_pending(attempted_at)"
         )
         _record(conn, 2)
+    if 3 not in applied:
+        for column, definition in PENDING_STEP_COLUMNS:
+            _ensure_column(conn, "ai_pending", column, definition)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_pending_session "
+            "ON ai_pending(session_id, step)"
+        )
+        _record(conn, 3)
     return LATEST
 
 

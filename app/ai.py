@@ -2,42 +2,59 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from typing import Any
 
 from . import domain, model
 
+MAX_STEPS = 4
 SYSTEM = (
     "你是 Agent Relay 的多智能体交接审阅助手。你只分析已授权的任务路由快照、"
-    "交接链和用户回填结果，不执行真实任务，不创造任务结果。必须只返回一个 JSON 对象，"
+    "交接链和用户回填结果，不执行真实任务，不创造任务结果。每一步只返回一个 JSON 对象，"
     "不要 Markdown 代码围栏。"
 )
 INSTRUCTIONS = {
     "judge": (
-        '返回 {"verdict":"ready|review|blocked","reason":"一句话依据",'
+        '最终返回 {"verdict":"ready|review|blocked","reason":"一句话依据",'
         '"evidence":["最多 4 条证据"]}。ready 只能在无未分配、无冲突且覆盖率已满时给出。'
     ),
     "explain": (
-        '返回 {"narrative":"不超过 120 字","bottleneck":"角色名",'
+        '最终返回 {"narrative":"不超过 120 字","bottleneck":"角色名",'
         '"critical_path":["任务"],"findings":["最多 4 条"]}。'
     ),
     "generate": (
-        '返回 {"checklist":["4 到 6 条"],"handoffs":[{"from":"","to":"","task":"",'
+        '最终返回 {"checklist":["4 到 6 条"],"handoffs":[{"from":"","to":"","task":"",'
         '"message":"","acceptance":""}],"note":"一句话"}。'
     ),
     "observe": (
-        '返回 {"notes":["候选解释"]}。你只能解释已给出的 read_job / read_observed_output '
-        "工具结果；证据状态、覆盖率和缺失项由本机重算，不得把候选说法当成已核验结果。"
+        '最终返回 {"notes":["候选解释"]}。你只能解释 read_job / read_observed_output '
+        "工具的实际返回；证据状态、覆盖率和缺失项由本机重算，不得把候选说法当成已核验结果。"
     ),
 }
 TOOL_CATALOG = [
-    {"name": "read_job", "description": "读取任务目标、角色、分配、冲突、交接和检查项"},
-    {"name": "read_observed_output", "description": "读取本次 observe 授权粘贴的任务回填文本"},
+    {
+        "name": "read_job",
+        "description": "读取任务目标、角色、分配、冲突、交接和当前检查项。",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "read_observed_output",
+        "description": "读取用户在 observe 页面粘贴的任务回填文本，只读，不接受路径或命令。",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
 ]
 STEP_SCHEMA = {
-    "action": "只允许 read_job、read_observed_output 或 finish；本客户端只发送一次请求",
-    "tool_observations": "请求中已附带只读工具结果，模型不得请求额外副作用工具",
-    "result": "finish 时放该能力的最终 JSON",
+    "action": "read_job | read_observed_output | finish",
+    "arguments": "只接受空对象；禁止 shell、文件、网络或写入参数",
+    "result": "finish 时放该能力的最终 JSON；工具步骤留空",
 }
+RULES = [
+    "你必须先调用 read_job，才能 finish；不允许凭空给出任务事实。",
+    "observe 如需用户回填，调用 read_observed_output；不要请求 shell、文件写入、网络或其他副作用工具。",
+    "每一步都会单独展示完整消息并等待用户确认；本次只返回一个步骤。",
+    "所有结论必须能追溯到实际工具返回；observe 的覆盖率由本机按已知任务名重算。",
+    "最多 4 步；第 4 步必须 finish，否则本机终止。",
+]
 
 
 class AIError(ValueError):
@@ -60,44 +77,61 @@ def snapshot(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _tool_observations(result: dict[str, Any], payload: dict[str, Any]) -> list[dict[str, Any]]:
-    observations = [
-        {"tool": "read_job", "result": snapshot(result)},
-    ]
-    output = str(payload.get("output", ""))
-    if output:
-        observations.append(
-            {
-                "tool": "read_observed_output",
-                "chars": len(output),
-                "digest": domain.digest(output),
-                "result": output[:20000],
-            }
-        )
-    return observations
+def job_digest(result: dict[str, Any]) -> str:
+    return domain.digest(result)
+
+
+def _observed_output(payload: dict[str, Any]) -> str:
+    return str(payload.get("output", ""))
+
+
+def _read_tool(tool: str, result: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    if tool == "read_job":
+        data = snapshot(result)
+        return {
+            "tool": "read_job",
+            "chars": len(json.dumps(data, ensure_ascii=False)),
+            "digest": domain.digest(data),
+            "result": data,
+        }
+    if tool == "read_observed_output":
+        output = _observed_output(payload)
+        return {
+            "tool": "read_observed_output",
+            "empty": not bool(output),
+            "chars": len(output),
+            "digest": domain.digest(output),
+            "result": output[:20000],
+        }
+    raise AIError(f"未登记的工具：{tool}")
+
+
+def execute_tool(tool: str, arguments: Any, result: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    if tool not in {item["name"] for item in TOOL_CATALOG}:
+        raise AIError(f"未登记的工具：{tool}")
+    if arguments not in (None, {}):
+        raise AIError("工具不接受参数，拒绝任意 shell/路径/网络输入")
+    return _read_tool(tool, result, payload)
 
 
 def messages_for(
-    result: dict[str, Any],
     capability: str,
-    payload: dict[str, Any] | None = None,
+    observations: list[dict[str, Any]],
+    step: int,
+    *,
+    max_steps: int = MAX_STEPS,
 ) -> list[dict[str, str]]:
     if capability not in INSTRUCTIONS:
         raise AIError("未知能力")
-    payload = payload or {}
     user: dict[str, Any] = {
         "task": capability,
         "instruction": INSTRUCTIONS[capability],
-        "job": snapshot(result),
         "tools": TOOL_CATALOG,
-        "tool_observations": _tool_observations(result, payload),
+        "tool_observations": observations,
         "step_schema": STEP_SCHEMA,
-        "rules": [
-            "只读工具结果已经在请求中，不能再请求 shell、文件写入、网络或其他副作用工具。",
-            "所有结论必须能追溯到 job 或 tool_observations。",
-            "observe 不得创造 PASS/FAIL；覆盖率由本机按已知任务名重算。",
-            "最终只返回一个 JSON 对象。",
-        ],
+        "step": step,
+        "max_steps": max_steps,
+        "rules": RULES,
     }
     return [
         {"role": "system", "content": SYSTEM},
@@ -108,8 +142,9 @@ def messages_for(
 def preview_text(result: dict[str, Any], capability: str, settings: dict[str, Any]) -> str:
     label = next(item["label"] for item in domain.CAPABILITIES if item["key"] == capability)
     return (
-        f"将把《{result['goal']}》的完整快照和只读工具结果发送给 "
-        f"{settings.get('model_name') or '模型'}，执行「{label}」能力。确认前不会联网。"
+        f"将把《{result['goal']}》的「{label}」拆成最多 {MAX_STEPS} 个只读步骤，"
+        f"逐步发送给 {settings.get('model_name') or '模型'}。每一步都会单独展示消息，"
+        "确认前不会联网；模型只能读取任务快照或用户回填，不能执行任务。"
     )
 
 
@@ -134,7 +169,7 @@ def run_local(
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     output = domain.capability(job["result"], capability, payload or {})
-    output["_meta"] = {"provider": "local", "model": "", "authoritative": False}
+    output["_meta"] = {"provider": "local", "model": "", "authoritative": False, "tools": [], "tool_trace": []}
     return store.save_run(job["id"], capability, payload or {}, output, provider="local")
 
 
@@ -145,24 +180,26 @@ def preview(store: Any, job: dict[str, Any], capability: str, payload: dict[str,
     settings = store.get_settings()
     if settings["mode"] != "byok":
         return {"kind": "run", "run": run_local(store, job, capability, payload)}
-    messages = messages_for(job["result"], capability, payload)
+    messages = messages_for(capability, [], 0)
     request = request_for(settings, messages)
-    return {
-        "kind": "pending",
-        "pending": store.create_pending(
-            job_id=job["id"],
-            capability=capability,
-            payload=payload,
-            messages=messages,
-            preview=preview_text(job["result"], capability, settings),
-            request=request,
-            job_digest=domain.digest(snapshot(job["result"])),
-            config_digest=store.config_digest(),
-            send_digest=send_digest(messages),
-            job_snapshot=snapshot(job["result"]),
-            config_snapshot=store.config_snapshot(),
-        ),
-    }
+    session_id = uuid.uuid4().hex[:12]
+    pending = store.create_pending(
+        job_id=job["id"],
+        capability=capability,
+        payload=payload,
+        messages=messages,
+        preview=preview_text(job["result"], capability, settings),
+        request=request,
+        job_digest=job_digest(job["result"]),
+        config_digest=store.config_digest(),
+        send_digest=send_digest(messages),
+        job_snapshot=snapshot(job["result"]),
+        config_snapshot=store.config_snapshot(),
+        session_id=session_id,
+        step=0,
+        trace=[],
+    )
+    return {"kind": "pending", "pending": pending}
 
 
 def _extract_json(content: str) -> dict[str, Any]:
@@ -180,6 +217,20 @@ def _extract_json(content: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise AIError("模型返回的 JSON 必须是对象")
     return data
+
+
+def _parse_step(content: str) -> dict[str, Any]:
+    data = _extract_json(content)
+    action = str(data.get("action", "")).strip()
+    if action not in {"read_job", "read_observed_output", "finish"}:
+        raise AIError("模型步骤 action 不合法")
+    arguments = data.get("arguments", {})
+    result = data.get("result", {})
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict) or not isinstance(result, dict):
+        raise AIError("模型步骤的 arguments/result 必须是对象")
+    return {"action": action, "arguments": arguments, "result": result}
 
 
 def _parse_output(data: dict[str, Any], capability: str, job_result: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -236,48 +287,92 @@ def parse_remote(
     return _parse_output(_extract_json(content), capability, job_result, payload or {})
 
 
-def confirm(store: Any, pending: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
-    settings = store.get_settings()
-    messages = pending["messages"]
-    claimed = store.claim_pending(
-        pending["id"],
-        job["id"],
-        int(settings["daily_limit"]),
-        job_digest=domain.digest(snapshot(job["result"])),
-        config_digest=store.config_digest(),
-        send_digest=send_digest(messages),
-    )
+def _trace_entry(step: int, action: str, observation: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "step": step,
+        "action": action,
+        "tool": observation["tool"],
+        "result": observation,
+    }
+
+
+def confirm(store: Any, pending: dict[str, Any]) -> dict[str, Any]:
+    claimed = store.claim_authorized(pending["id"], pending["job_id"])
+    settings = claimed["settings"]
+    job = claimed["job"]
+    pending = claimed["pending"]
+    token = claimed["claim_token"]
+    trace = list(pending.get("trace") or [])
+    step = int(pending.get("step", 0))
     try:
-        result = model.complete(
+        response = model.complete(
             base_url=settings["base_url"],
-            api_key=store.get_api_key(),
+            api_key=settings["_api_key"],
             model=settings["model_name"],
-            messages=messages,
+            messages=pending["messages"],
             max_tokens=int(settings["max_output_tokens"]),
             timeout=float(settings["timeout_seconds"]),
         )
-        output = parse_remote(result.content, claimed["capability"], job["result"], claimed["payload"])
-        output["_meta"] = {
-            "provider": "byok",
-            "model": settings["model_name"],
-            "input_tokens": result.input_tokens,
-            "output_tokens": result.output_tokens,
-            "latency_ms": result.latency_ms,
-            "tools": ["read_job"] + (["read_observed_output"] if claimed["payload"].get("output") else []),
-        }
-        run = store.save_run(
-            job["id"],
-            claimed["capability"],
-            claimed["payload"],
-            output,
-            provider="byok",
-            model=settings["model_name"],
-            latency_ms=result.latency_ms,
-            input_tokens=result.input_tokens,
-            output_tokens=result.output_tokens,
+        step_data = _parse_step(response.content)
+        action = step_data["action"]
+
+        if action == "finish":
+            if not any(item.get("action") == "read_job" for item in trace):
+                raise AIError("模型未读取任务快照就尝试结束，已拒绝")
+            output = _parse_output(step_data["result"], pending["capability"], job["result"], pending["payload"])
+            output["_meta"] = {
+                "provider": "byok",
+                "model": settings["model_name"],
+                "input_tokens": response.input_tokens,
+                "output_tokens": response.output_tokens,
+                "latency_ms": response.latency_ms,
+                "steps": step + 1,
+                "tools": [item["tool"] for item in trace] + ["finish"],
+                "tool_trace": trace,
+            }
+            return {
+                "kind": "run",
+                "run": store.complete_pending_with_run(
+                    pending["id"],
+                    token,
+                    claimed["job_digest"],
+                    capability=pending["capability"],
+                    payload=pending["payload"],
+                    output=output,
+                    model_name=settings["model_name"],
+                    latency_ms=response.latency_ms,
+                    input_tokens=response.input_tokens,
+                    output_tokens=response.output_tokens,
+                ),
+            }
+
+        if step + 1 >= MAX_STEPS:
+            raise AIError("已达 4 步上限，模型仍未结束")
+        observation = execute_tool(action, step_data["arguments"], job["result"], pending["payload"])
+        trace.append(_trace_entry(step, action, observation))
+        next_step = step + 1
+        messages = messages_for(pending["capability"], [item["result"] for item in trace], next_step)
+        next_pending = store.complete_step(
+            pending["id"],
+            token,
+            claimed["job_digest"],
+            next_pending={
+                "payload": pending["payload"],
+                "messages": messages,
+                "preview": (
+                    f"第 {next_step + 1}/{MAX_STEPS} 步：已执行只读工具 {action}，"
+                    "确认后再发送下一步；模型仍不能执行任务。"
+                ),
+                "request": request_for(settings, messages),
+                "send_digest": send_digest(messages),
+                "job_snapshot": snapshot(job["result"]),
+                "config_snapshot": pending["config_snapshot"],
+                "session_id": pending["session_id"],
+                "step": next_step,
+                "trace": trace,
+            },
         )
-        store.complete_pending(claimed["id"])
-        return run
+        return {"kind": "pending", "pending": next_pending}
     except (model.ModelError, AIError, ValueError) as exc:
-        store.fail_pending(claimed["id"], str(exc))
+        store.fail_pending(pending["id"], token, str(exc))
         raise

@@ -12,6 +12,8 @@ from app.store import Store
 class SyntheticModel(BaseHTTPRequestHandler):
     calls = 0
     mode = "ok"
+    actions: list[str] = []
+    requests: list[dict] = []
 
     def _json(self, code, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -25,6 +27,7 @@ class SyntheticModel(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         type(self).calls += 1
+        type(self).requests.append(body)
         if type(self).mode == "redirect":
             self.send_response(302)
             self.send_header("Location", "http://example.invalid/leak")
@@ -33,21 +36,33 @@ class SyntheticModel(BaseHTTPRequestHandler):
             return
         if type(self).mode == "bad":
             content = "not json"
+            action = "bad"
         else:
-            task = json.loads(body["messages"][1]["content"])["task"]
-            if task == "judge":
-                result = {"verdict": "review", "reason": "仍有未合并任务", "evidence": ["a"]}
-            elif task == "explain":
-                result = {"narrative": "链", "bottleneck": "r", "critical_path": ["a"], "findings": ["f"]}
-            elif task == "generate":
-                result = {
-                    "checklist": ["c1", "c2", "c3", "c4"],
-                    "handoffs": [{"from": "r", "to": "w", "task": "b", "message": "m", "acceptance": "a"}],
-                    "note": "draft",
-                }
+            turn = json.loads(body["messages"][1]["content"])
+            observations = turn["tool_observations"]
+            task = turn["task"]
+            if type(self).mode == "skip" and not observations:
+                action = "finish"
+                result = self.final_payload(task)
+            elif type(self).mode == "shell" and observations:
+                action = "shell"
+                result = {}
+            elif not observations:
+                action = "read_job"
+                result = {}
+            elif task == "observe" and not any(item["tool"] == "read_observed_output" for item in observations):
+                coverage = observations[0]["result"].get("coverage", 0)
+                if coverage < 1:
+                    action = "read_observed_output"
+                    result = {}
+                else:
+                    action = "finish"
+                    result = self.final_payload(task)
             else:
-                result = {"notes": ["模型候选解释"]}
-            content = json.dumps(result, ensure_ascii=False)
+                action = "finish"
+                result = self.final_payload(task)
+            type(self).actions.append(action)
+            content = json.dumps({"action": action, "arguments": {}, "result": result}, ensure_ascii=False)
         self._json(
             200,
             {
@@ -55,6 +70,20 @@ class SyntheticModel(BaseHTTPRequestHandler):
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5},
             },
         )
+
+    @staticmethod
+    def final_payload(task):
+        if task == "judge":
+            return {"verdict": "review", "reason": "仍有未合并任务", "evidence": ["a"]}
+        if task == "explain":
+            return {"narrative": "链", "bottleneck": "r", "critical_path": ["a"], "findings": ["f"]}
+        if task == "generate":
+            return {
+                "checklist": ["c1", "c2", "c3", "c4"],
+                "handoffs": [{"from": "r", "to": "w", "task": "b", "message": "m", "acceptance": "a"}],
+                "note": "draft",
+            }
+        return {"notes": ["模型候选解释"]}
 
     def log_message(self, *args):
         return
@@ -95,20 +124,53 @@ class AITest(unittest.TestCase):
         self.job = self.store.save(domain.KIND, self.payload, domain.create(self.payload))
         SyntheticModel.calls = 0
         SyntheticModel.mode = "ok"
+        SyntheticModel.actions = []
+        SyntheticModel.requests = []
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_preview_never_sends(self):
+    def drive(self, pending):
+        outcome = {"kind": "pending", "pending": pending["pending"]}
+        for _ in range(6):
+            if outcome["kind"] == "run":
+                return outcome["run"]
+            outcome = ai.confirm(self.store, outcome["pending"])
+        self.fail("模型步骤没有在 4 步内结束")
+
+    def test_preview_never_sends_and_starts_with_empty_observations(self):
         pending = ai.preview(self.store, self.job, "judge")
         self.assertEqual(pending["kind"], "pending")
         self.assertEqual(SyntheticModel.calls, 0)
         self.assertNotIn("sk-test", json.dumps(pending["pending"]["request_json"]))
-        messages = pending["pending"]["messages"]
-        self.assertEqual(messages[0]["role"], "system")
-        self.assertIn("read_job", messages[1]["content"])
+        turn = json.loads(pending["pending"]["messages"][1]["content"])
+        self.assertEqual(turn["step"], 0)
+        self.assertEqual(turn["tool_observations"], [])
+        self.assertEqual(pending["pending"]["trace"], [])
 
-    def test_four_capabilities_confirm_once(self):
+    def test_stepwise_observe_trace_and_tool_choice(self):
+        run = self.drive(ai.preview(self.store, self.job, "observe", {"output": "a=done"}))
+        self.assertEqual(SyntheticModel.actions, ["read_job", "read_observed_output", "finish"])
+        self.assertEqual(SyntheticModel.calls, 3)
+        self.assertTrue(run["output"]["authoritative"])
+        self.assertEqual(run["output"]["coverage"], 0.5)
+        self.assertEqual(run["output"]["model_notes"], ["模型候选解释"])
+        self.assertEqual(run["output"]["_meta"]["tools"], ["read_job", "read_observed_output", "finish"])
+        self.assertEqual(len(run["output"]["_meta"]["tool_trace"]), 2)
+
+    def test_two_observations_choose_different_next_action(self):
+        merged = domain.act(
+            self.job,
+            "merge",
+            {"note": "a=done\nb=done"},
+        )
+        self.job = self.store.update_result(self.job["id"], merged)
+        run = self.drive(ai.preview(self.store, self.job, "observe", {"output": "a=done\nb=done"}))
+        self.assertEqual(SyntheticModel.actions, ["read_job", "finish"])
+        self.assertEqual(run["output"]["coverage"], 1.0)
+        self.assertNotIn("read_observed_output", run["output"]["_meta"]["tools"])
+
+    def test_four_capabilities_finish_without_sending_more_than_confirmed(self):
         cases = {
             "judge": {},
             "explain": {},
@@ -120,21 +182,67 @@ class AITest(unittest.TestCase):
                 before = SyntheticModel.calls
                 pending = ai.preview(self.store, self.job, capability, payload)
                 self.assertEqual(SyntheticModel.calls, before)
-                run = ai.confirm(self.store, pending["pending"], self.job)
-                self.assertEqual(SyntheticModel.calls, before + 1)
+                run = self.drive(pending)
                 self.assertEqual(run["provider"], "byok")
                 self.assertEqual(run["capability"], capability)
-                self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "completed")
-                if capability == "observe":
-                    self.assertTrue(run["output"]["authoritative"])
-                    self.assertEqual(run["output"]["coverage"], 0.5)
-                    self.assertEqual(run["output"]["model_notes"], ["模型候选解释"])
+                self.assertGreater(SyntheticModel.calls, before)
+                self.assertEqual(run["output"]["_meta"]["tools"][0], "read_job")
 
     def test_config_change_invalidates_confirmation_without_sending(self):
         pending = ai.preview(self.store, self.job, "judge")
         self.store.save_settings({"mode": "byok", "model_name": "other-model"})
         with self.assertRaises(ValueError):
-            ai.confirm(self.store, pending["pending"], self.job)
+            ai.confirm(self.store, pending["pending"])
+        self.assertEqual(SyntheticModel.calls, 0)
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "stale")
+
+    def test_key_change_invalidates_confirmation_without_sending(self):
+        pending = ai.preview(self.store, self.job, "judge")
+        self.store.save_settings({"mode": "byok", "model_name": "test-model"}, api_key="sk-new")
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, pending["pending"])
+        self.assertEqual(SyntheticModel.calls, 0)
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "stale")
+
+    def test_key_deletion_and_endpoint_change_invalidate_confirmation(self):
+        pending = ai.preview(self.store, self.job, "judge")
+        self.store.save_settings(
+            {"mode": "byok", "base_url": "https://other.example/v1", "model_name": "test-model"}
+        )
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, pending["pending"])
+        self.assertEqual(SyntheticModel.calls, 0)
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "stale")
+        other = ai.preview(self.store, self.job, "judge")
+        self.store.save_settings({"mode": "local"}, clear_key=True)
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, other["pending"])
+        self.assertEqual(SyntheticModel.calls, 0)
+
+    def test_cancelled_confirmation_never_sends(self):
+        pending = ai.preview(self.store, self.job, "judge")
+        self.assertTrue(self.store.cancel_pending(pending["pending"]["id"], pending["pending"]["job_id"]))
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, pending["pending"])
+        self.assertEqual(SyntheticModel.calls, 0)
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "cancelled")
+
+    def test_failed_step_cannot_be_reclaimed_and_new_preview_still_works(self):
+        pending = ai.preview(self.store, self.job, "judge")
+        claimed = self.store.claim_authorized(pending["pending"]["id"], pending["pending"]["job_id"])
+        self.assertTrue(self.store.fail_pending(pending["pending"]["id"], claimed["claim_token"], "boom"))
+        with self.assertRaises(ValueError):
+            self.store.claim_authorized(pending["pending"]["id"], pending["pending"]["job_id"])
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "failed")
+        run = self.drive(ai.preview(self.store, self.job, "judge"))
+        self.assertEqual(run["capability"], "judge")
+
+    def test_task_change_invalidates_confirmation_without_sending(self):
+        pending = ai.preview(self.store, self.job, "judge")
+        changed = domain.act(self.job, "merge", {"note": "a=done"})
+        self.store.update_result(self.job["id"], changed)
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, pending["pending"])
         self.assertEqual(SyntheticModel.calls, 0)
         self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "stale")
 
@@ -142,9 +250,24 @@ class AITest(unittest.TestCase):
         SyntheticModel.mode = "bad"
         pending = ai.preview(self.store, self.job, "judge")
         with self.assertRaises(ai.AIError):
-            ai.confirm(self.store, pending["pending"], self.job)
+            ai.confirm(self.store, pending["pending"])
         self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "failed")
         self.assertEqual(self.store.list_runs(self.job["id"]), [])
+
+    def test_finish_without_read_job_is_rejected(self):
+        SyntheticModel.mode = "skip"
+        pending = ai.preview(self.store, self.job, "judge")
+        with self.assertRaises(ai.AIError):
+            ai.confirm(self.store, pending["pending"])
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "failed")
+        self.assertEqual(self.store.list_runs(self.job["id"]), [])
+
+    def test_unknown_tool_is_rejected(self):
+        SyntheticModel.mode = "shell"
+        pending = ai.preview(self.store, self.job, "judge")
+        with self.assertRaises(ai.AIError):
+            ai.confirm(self.store, pending["pending"])
+        self.assertEqual(self.store.get_pending(pending["pending"]["id"])["status"], "failed")
 
     def test_redirect_is_refused(self):
         SyntheticModel.mode = "redirect"

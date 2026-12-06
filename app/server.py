@@ -94,6 +94,7 @@ textarea{{resize:vertical}} small{{display:block;color:var(--muted);font-weight:
 .check{{padding:9px 11px;border:1px solid var(--line);border-radius:10px;margin:7px 0;background:#f8fafc}} .check-pass{{border-left:4px solid var(--ok)}} .check-warn{{border-left:4px solid #d97706}} .check-block{{border-left:4px solid var(--bad)}}
 .lane{{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:#fff}} .lane h4{{margin:0 0 6px}} .task{{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:3px 9px;margin:3px 4px 3px 0;font-size:13px}}
 .handoff{{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px dashed var(--line)}} .handoff:last-child{{border-bottom:0}} .handoff-no{{width:26px;height:26px;flex:0 0 26px;border-radius:50%;background:#0f172a;color:#fff;display:grid;place-items:center;font-size:12px}}
+.trace{{border-left:3px solid #93c5fd;background:#f8fafc;border-radius:0 9px 9px 0;padding:8px 11px;margin:7px 0}}
 .run-list{{display:grid;gap:8px}} .run-item{{display:grid;grid-template-columns:1.1fr .5fr .9fr 1.2fr;gap:8px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:#f8fafc}} .run-item b{{font-size:14px}} .run-item span{{font-size:13px;color:var(--muted)}}
 .job-list{{display:grid;gap:8px}} .job-item{{display:grid;grid-template-columns:minmax(0,1fr) auto 92px 74px;gap:12px;align-items:center;border:1px solid var(--line);border-radius:11px;padding:11px 13px;background:#f8fafc;color:var(--ink)}} .job-item:hover{{border-color:#a9b8d8;text-decoration:none}} .job-item .metric{{text-align:center}} .job-item .metric b{{display:block;font-size:18px}} .job-item .metric span{{font-size:12px;color:var(--muted)}}
 pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:11px;overflow:auto;max-height:560px;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}}
@@ -248,7 +249,7 @@ def job_page(job: dict[str, Any]) -> str:
 <button class="btn" type="submit">合并并重算覆盖率</button></form>
 {f'<div class="notice bad">未知任务：{esc("、".join(result.get("unknown_results", [])))}</div>' if result.get("unknown_results") else ""}</div>
 <div class="card"><h2>AI 能力</h2>
-<p class="muted small">默认本地确定性规则；切到 BYOK 后每次请求先展示完整消息和摘要，确认前不联网。</p>
+<p class="muted small">默认本地确定性规则；切到 BYOK 后模型按最多 4 步选择只读工具，每一步都展示完整消息并单独确认，确认前不联网。</p>
 <div class="btn-row">{capabilities}</div>
 <h3>观察回填</h3>{observe_form}
 <h3>最近运行</h3>{run_rows(runs)}</div>'''
@@ -258,7 +259,7 @@ def job_page(job: dict[str, Any]) -> str:
 def settings_page(error: str = "", saved: bool = False) -> str:
     settings = STORE.get_settings() if STORE else {"mode": "local"}
     key_status = "已保存 Key（只显示指纹）" if settings.get("api_key_saved") else "未保存 Key"
-    body = f'''<section class="hero"><div><h1>模型设置</h1><p>本地模式不发任何网络请求。BYOK 模式使用 OpenAI 兼容端点；Key 由服务端加密保存，页面不返回明文。</p></div></section>
+    body = f'''<section class="hero"><div><h1>模型设置</h1><p>本地模式不发任何网络请求。BYOK 模式使用 OpenAI 兼容端点，按最多 4 步逐次展示并确认；Key 由服务端加密保存，页面不返回明文。</p></div></section>
 {f'<div class="notice bad">{esc(error)}</div>' if error else ""}
 {'<div class="notice">设置已保存。</div>' if saved else ""}
 <div class="card"><form method="post" action="/ai/settings">
@@ -280,11 +281,20 @@ def pending_page(pending: dict[str, Any]) -> str:
     job = STORE.get(pending["job_id"]) if STORE else None
     label = next((item["label"] for item in domain.CAPABILITIES if item["key"] == pending["capability"]), pending["capability"])
     message = json.dumps(pending["messages"], ensure_ascii=False, indent=2)
-    body = f'''<section class="hero"><div><h1>确认「{esc(label)}」外发</h1><p>{esc(pending["preview"])}</p></div></section>
-<div class="card"><div class="kv"><b>任务</b><span><a href="/jobs/{esc(pending["job_id"])}">{esc(job["result"]["goal"] if job else pending["job_id"])}</a></span><b>状态</b><span>{badge(pending["status"])}</span><b>过期时间</b><span>{esc(pending["expires_at"])}</span><b>任务摘要</b><span><code>{esc(pending["job_digest"][:24])}…</code></span><b>配置摘要</b><span><code>{esc(pending["config_digest"][:24])}…</code></span><b>发送摘要</b><span><code>{esc(pending["send_digest"][:24])}…</code></span></div>
-<div class="notice warn">确认后才会向模型端点发送一次请求。发送前若任务、配置、Key 或消息有任何变化，本确认会自动作废。</div>
-<h3>完整消息</h3><pre>{esc(message)}</pre>
-<div class="btn-row"><form method="post" action="/ai/pending/{esc(pending["id"])}/confirm"><button class="btn" type="submit">确认发送一次</button></form><form method="post" action="/ai/pending/{esc(pending["id"])}/cancel"><button class="btn secondary" type="submit">取消</button></form><a class="btn ghost" href="/jobs/{esc(pending["job_id"])}">返回任务</a></div></div>'''
+    traces = pending.get("trace") or []
+    trace_html = "".join(
+        f'<div class="trace"><b>第 {esc(item["step"] + 1)} 步 · {esc(item["tool"])}</b>'
+        f'<div class="small muted">摘要：<code>{esc(item["result"].get("digest", "")[:24])}</code>'
+        f' · {esc(item["result"].get("chars", ""))} 字符</div></div>'
+        for item in traces
+    ) or '<p class="muted small">尚未执行工具。</p>'
+    next_step = int(pending.get("step", 0)) + 1
+    body = f'''<section class="hero"><div><h1>确认「{esc(label)}」第 {next_step}/4 步外发</h1><p>{esc(pending["preview"])}</p></div></section>
+<div class="card"><div class="kv"><b>任务</b><span><a href="/jobs/{esc(pending["job_id"])}">{esc(job["result"]["goal"] if job else pending["job_id"])}</a></span><b>状态</b><span>{badge(pending["status"])}</span><b>步骤</b><span>{next_step} / 4</span><b>过期时间</b><span>{esc(pending["expires_at"])}</span><b>任务摘要</b><span><code>{esc(pending["job_digest"][:24])}…</code></span><b>配置摘要</b><span><code>{esc(pending["config_digest"][:24])}…</code></span><b>发送摘要</b><span><code>{esc(pending["send_digest"][:24])}…</code></span></div>
+<div class="notice warn">确认后只会向模型端点发送这一步；模型只能选择已登记的只读工具。任务、配置、Key 或消息有任何变化，本确认会自动作废。</div>
+<h3>已执行工具轨迹</h3>{trace_html}
+<h3>本步完整消息</h3><pre>{esc(message)}</pre>
+<div class="btn-row"><form method="post" action="/ai/pending/{esc(pending["id"])}/confirm"><button class="btn" type="submit">确认发送第 {next_step} 步</button></form><form method="post" action="/ai/pending/{esc(pending["id"])}/cancel"><button class="btn secondary" type="submit">取消</button></form><a class="btn ghost" href="/jobs/{esc(pending["job_id"])}">返回任务</a></div></div>'''
     return layout("确认外发", body, "workbench")
 
 
@@ -292,8 +302,17 @@ def run_page(run: dict[str, Any]) -> str:
     label = next((item["label"] for item in domain.CAPABILITIES if item["key"] == run["capability"]), run["capability"])
     output = json.dumps(run["output"], ensure_ascii=False, indent=2)
     input_text = json.dumps(run["input"], ensure_ascii=False, indent=2)
+    meta = run["output"].get("_meta", {})
+    traces = meta.get("tool_trace") or []
+    trace_html = "".join(
+        f'<div class="trace"><b>第 {esc(item.get("step", 0) + 1)} 步 · {esc(item.get("tool", ""))}</b>'
+        f'<div class="small muted">摘要：<code>{esc(item.get("result", {}).get("digest", "")[:24])}</code>'
+        f' · {esc(item.get("result", {}).get("chars", ""))} 字符</div></div>'
+        for item in traces
+    ) or '<p class="muted small">本运行没有调用工具。</p>'
     body = f'''<section class="hero"><div><h1>AI 运行 · {esc(label)}</h1><p class="muted">{esc(run["id"])} · {esc(run["created_at"])}</p></div><a class="btn ghost" href="/jobs/{esc(run["job_id"])}">返回任务</a></section>
 <div class="card"><div class="kv"><b>来源</b><span>{esc(run["provider"])}</span><b>模型</b><span>{esc(run["model"] or "本地规则")}</span><b>输入 tokens</b><span>{esc(run["input_tokens"])}</span><b>输出 tokens</b><span>{esc(run["output_tokens"])}</span><b>延迟</b><span>{esc(run["latency_ms"])} ms</span></div>
+<h3>只读工具轨迹</h3>{trace_html}
 <h3>输出</h3><pre>{esc(output)}</pre><h3>输入</h3><pre>{esc(input_text)}</pre></div>'''
     return layout("AI 运行", body, "audit")
 
@@ -321,7 +340,7 @@ def export_payload(job: dict[str, Any]) -> dict[str, Any]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "AgentRelay/0.2"
+    server_version = "AgentRelay/0.3"
 
     def _send(self, code: int, body: str, content_type: str = "text/html; charset=utf-8") -> None:
         data = body.encode("utf-8")
@@ -435,8 +454,10 @@ class Handler(BaseHTTPRequestHandler):
                 job = STORE.get(pending["job_id"])
                 if not job:
                     raise ValueError("任务不存在")
-                run = ai.confirm(STORE, pending, job)
-                return self._redirect(f"/jobs/{job['id']}?run={run['id']}")
+                outcome = ai.confirm(STORE, pending)
+                if outcome["kind"] == "pending":
+                    return self._redirect(f"/ai/pending/{outcome['pending']['id']}")
+                return self._redirect(f"/jobs/{job['id']}?run={outcome['run']['id']}")
             match = re.fullmatch(r"/ai/pending/([a-f0-9]{12})/cancel", path)
             if match:
                 pending = STORE.get_pending(match.group(1))
