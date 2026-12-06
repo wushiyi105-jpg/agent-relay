@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 .venv/
 data/
+artifacts/
+.ruff_cache/
+*.egg-info/
+dist/
+build/

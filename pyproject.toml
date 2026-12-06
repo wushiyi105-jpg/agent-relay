@@ -4,14 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-relay"
-version = "0.1.0"
-description = "多智能体分工与交接"
+version = "0.2.0"
+description = "多智能体分工、技能路由与交接工作台"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["cryptography>=42"]
 authors = [{name = "大钊"}]
+
+[project.optional-dependencies]
+ui = ["playwright==1.49.1"]
+dev = ["ruff==0.17.6", "unittest-xml-reporting==3.2.0"]
 
 [project.scripts]
 agent-relay = "app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
