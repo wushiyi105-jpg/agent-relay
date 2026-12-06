@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import model
+from . import model as model_client
 
 
 class HttpModelAdapter:
@@ -18,8 +18,8 @@ class HttpModelAdapter:
         messages: list[dict[str, str]],
         max_tokens: int,
         timeout: float,
-    ) -> model.ModelResult:
-        return model.complete(
+    ) -> model_client.ModelResult:
+        return model_client.complete(
             base_url=base_url,
             api_key=api_key,
             model=model,
@@ -29,7 +29,7 @@ class HttpModelAdapter:
         )
 
     def probe(self, base_url: str, api_key: str, timeout: float) -> None:
-        model.probe(base_url, api_key, timeout)
+        model_client.probe(base_url, api_key, timeout)
 
 
 class SqliteStoreAdapter:
