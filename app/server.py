@@ -95,6 +95,7 @@ textarea{{resize:vertical}} small{{display:block;color:var(--muted);font-weight:
 .lane{{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:#fff}} .lane h4{{margin:0 0 6px}} .task{{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:3px 9px;margin:3px 4px 3px 0;font-size:13px}}
 .handoff{{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px dashed var(--line)}} .handoff:last-child{{border-bottom:0}} .handoff-no{{width:26px;height:26px;flex:0 0 26px;border-radius:50%;background:#0f172a;color:#fff;display:grid;place-items:center;font-size:12px}}
 .run-list{{display:grid;gap:8px}} .run-item{{display:grid;grid-template-columns:1.1fr .5fr .9fr 1.2fr;gap:8px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:#f8fafc}} .run-item b{{font-size:14px}} .run-item span{{font-size:13px;color:var(--muted)}}
+.job-list{{display:grid;gap:8px}} .job-item{{display:grid;grid-template-columns:minmax(0,1fr) auto 92px 74px;gap:12px;align-items:center;border:1px solid var(--line);border-radius:11px;padding:11px 13px;background:#f8fafc;color:var(--ink)}} .job-item:hover{{border-color:#a9b8d8;text-decoration:none}} .job-item .metric{{text-align:center}} .job-item .metric b{{display:block;font-size:18px}} .job-item .metric span{{font-size:12px;color:var(--muted)}}
 pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:11px;overflow:auto;max-height:560px;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}}
 .notice{{background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;border-radius:11px;padding:11px 13px;margin:12px 0}} .notice.warn{{background:#fffbeb;border-color:#fde68a;color:#92400e}} .notice.bad{{background:#fef2f2;border-color:#fecaca;color:#991b1b}}
 .kv{{display:grid;grid-template-columns:150px 1fr;gap:5px 12px}} .kv b{{color:var(--muted);font-size:13px}}
@@ -102,7 +103,7 @@ pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0
 .footer{{color:var(--muted);font-size:12px;margin-top:30px;text-align:center}}
 a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{{outline:3px solid #f59e0b;outline-offset:2px}}
 @media(max-width:820px){{.grid{{grid-template-columns:repeat(2,minmax(0,1fr))}} .hero{{display:block}} .site-header .wrap{{gap:10px}}}}
-@media(max-width:520px){{.grid{{grid-template-columns:1fr}} .wrap{{padding:18px 14px 36px}} .card{{padding:15px;border-radius:13px}} .hero h1{{font-size:24px}} th,td{{padding:8px 5px}} .kv{{grid-template-columns:1fr}} .run-item{{grid-template-columns:1fr 1fr;gap:4px 10px}} .run-item .run-job{{grid-column:1 / -1}}}}
+@media(max-width:520px){{.grid{{grid-template-columns:1fr}} .wrap{{padding:18px 14px 36px}} .card{{padding:15px;border-radius:13px}} .hero h1{{font-size:24px}} th,td{{padding:8px 5px}} .kv{{grid-template-columns:1fr}} .run-item{{grid-template-columns:1fr 1fr;gap:4px 10px}} .run-item .run-job{{grid-column:1 / -1}} .run-item .run-time{{grid-column:1 / -1;font-size:12px}} .job-item{{grid-template-columns:minmax(0,1fr) auto;gap:8px 12px}} .job-item .metric{{text-align:left}} .job-item .metric b{{display:inline;font-size:15px;margin-right:4px}} .job-item .metric span{{font-size:12px}}}}
 </style></head><body>
 <header class="site-header"><div class="wrap"><div class="brand">Agent Relay <small>多智能体交接</small></div><nav class="nav">{links}</nav></div></header>
 <main class="wrap">{body}<div class="footer">{esc(domain.TITLE)} v{esc(domain.VERSION)} · 本地 SQLite · 未连接真实业务系统</div></main>
@@ -112,18 +113,17 @@ a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,
 def job_rows(jobs: list[dict[str, Any]]) -> str:
     if not jobs:
         return '<div class="empty">还没有接力任务。先建立一个目标。</div>'
-    rows = "".join(
-        f'<tr><td><a href="/jobs/{esc(item["id"])}">{esc(item["result"].get("goal", item["id"]))}</a>'
-        f'<div class="small muted">{esc(item["id"])} · {esc(item["created_at"])}</div></td>'
-        f'<td>{badge(item["result"].get("status", "partial"))}</td>'
-        f'<td>{int(item["result"].get("coverage", 0) * 100)}%</td>'
-        f'<td>{esc(len(item["result"].get("handoffs", [])))}</td></tr>'
-        for item in jobs
-    )
-    return (
-        '<table><thead><tr><th>目标</th><th>状态</th><th>覆盖率</th><th>交接</th></tr></thead>'
-        f"<tbody>{rows}</tbody></table>"
-    )
+    items = []
+    for item in jobs:
+        result = item["result"]
+        items.append(
+            f'<a class="job-item" href="/jobs/{esc(item["id"])}"><div><b>{esc(result.get("goal", item["id"]))}</b>'
+            f'<div class="small muted">{esc(item["id"])} · {esc(item["created_at"])}</div></div>'
+            f'{badge(result.get("status", "partial"))}'
+            f'<div class="metric"><b>{int(result.get("coverage", 0) * 100)}%</b><span>覆盖率</span></div>'
+            f'<div class="metric"><b>{esc(len(result.get("handoffs", [])))}</b><span>交接</span></div></a>'
+        )
+    return f'<div class="job-list">{"".join(items)}</div>'
 
 
 def workbench_page() -> str:
@@ -207,7 +207,7 @@ def run_rows(runs: list[dict[str, Any]], show_job: bool = False) -> str:
         items.append(
             f'<div class="run-item"><b><a href="/ai/runs/{esc(run["id"])}">{esc(label)}</a></b>'
             f'<span>{esc(run["provider"])} · {esc(run["model"] or "本地规则")}</span>'
-            f'<span>{esc(run["created_at"])}</span>{job}</div>'
+            f'<span class="run-time">{esc(run["created_at"])}</span>{job}</div>'
         )
     return f'<div class="run-list">{"".join(items)}</div>'
 
