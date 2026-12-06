@@ -94,6 +94,7 @@ textarea{{resize:vertical}} small{{display:block;color:var(--muted);font-weight:
 .check{{padding:9px 11px;border:1px solid var(--line);border-radius:10px;margin:7px 0;background:#f8fafc}} .check-pass{{border-left:4px solid var(--ok)}} .check-warn{{border-left:4px solid #d97706}} .check-block{{border-left:4px solid var(--bad)}}
 .lane{{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:#fff}} .lane h4{{margin:0 0 6px}} .task{{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:3px 9px;margin:3px 4px 3px 0;font-size:13px}}
 .handoff{{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px dashed var(--line)}} .handoff:last-child{{border-bottom:0}} .handoff-no{{width:26px;height:26px;flex:0 0 26px;border-radius:50%;background:#0f172a;color:#fff;display:grid;place-items:center;font-size:12px}}
+.run-list{{display:grid;gap:8px}} .run-item{{display:grid;grid-template-columns:1.1fr .5fr .9fr 1.2fr;gap:8px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:#f8fafc}} .run-item b{{font-size:14px}} .run-item span{{font-size:13px;color:var(--muted)}}
 pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:11px;overflow:auto;max-height:560px;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}}
 .notice{{background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;border-radius:11px;padding:11px 13px;margin:12px 0}} .notice.warn{{background:#fffbeb;border-color:#fde68a;color:#92400e}} .notice.bad{{background:#fef2f2;border-color:#fecaca;color:#991b1b}}
 .kv{{display:grid;grid-template-columns:150px 1fr;gap:5px 12px}} .kv b{{color:var(--muted);font-size:13px}}
@@ -101,7 +102,7 @@ pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0
 .footer{{color:var(--muted);font-size:12px;margin-top:30px;text-align:center}}
 a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{{outline:3px solid #f59e0b;outline-offset:2px}}
 @media(max-width:820px){{.grid{{grid-template-columns:repeat(2,minmax(0,1fr))}} .hero{{display:block}} .site-header .wrap{{gap:10px}}}}
-@media(max-width:520px){{.grid{{grid-template-columns:1fr}} .wrap{{padding:18px 14px 36px}} .card{{padding:15px;border-radius:13px}} .hero h1{{font-size:24px}} th,td{{padding:8px 5px}} .kv{{grid-template-columns:1fr}}}}
+@media(max-width:520px){{.grid{{grid-template-columns:1fr}} .wrap{{padding:18px 14px 36px}} .card{{padding:15px;border-radius:13px}} .hero h1{{font-size:24px}} th,td{{padding:8px 5px}} .kv{{grid-template-columns:1fr}} .run-item{{grid-template-columns:1fr 1fr;gap:4px 10px}} .run-item .run-job{{grid-column:1 / -1}}}}
 </style></head><body>
 <header class="site-header"><div class="wrap"><div class="brand">Agent Relay <small>多智能体交接</small></div><nav class="nav">{links}</nav></div></header>
 <main class="wrap">{body}<div class="footer">{esc(domain.TITLE)} v{esc(domain.VERSION)} · 本地 SQLite · 未连接真实业务系统</div></main>
@@ -199,19 +200,16 @@ def checks_list(result: dict[str, Any]) -> str:
 def run_rows(runs: list[dict[str, Any]], show_job: bool = False) -> str:
     if not runs:
         return '<div class="empty">还没有 AI 运行记录。</div>'
-    rows = []
+    items = []
     for run in runs:
         label = next((item["label"] for item in domain.CAPABILITIES if item["key"] == run["capability"]), run["capability"])
-        job = f'<a href="/jobs/{esc(run["job_id"])}">{esc(run["job_id"])}</a>' if show_job else ""
-        rows.append(
-            f'<tr><td><a href="/ai/runs/{esc(run["id"])}">{esc(label)}</a><div class="small muted">{esc(run["id"])}</div></td>'
-            f'<td>{esc(run["provider"])}</td><td>{esc(run["model"] or "本地规则")}</td>'
-            f'<td class="small muted">{esc(run["created_at"])}</td><td>{job}</td></tr>'
+        job = f'<a class="run-job" href="/jobs/{esc(run["job_id"])}">任务 {esc(run["job_id"])}</a>' if show_job else ""
+        items.append(
+            f'<div class="run-item"><b><a href="/ai/runs/{esc(run["id"])}">{esc(label)}</a></b>'
+            f'<span>{esc(run["provider"])} · {esc(run["model"] or "本地规则")}</span>'
+            f'<span>{esc(run["created_at"])}</span>{job}</div>'
         )
-    return (
-        '<table><thead><tr><th>能力</th><th>来源</th><th>模型</th><th>时间</th><th>任务</th></tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table>'
-    )
+    return f'<div class="run-list">{"".join(items)}</div>'
 
 
 def job_page(job: dict[str, Any]) -> str:
@@ -243,7 +241,7 @@ def job_page(job: dict[str, Any]) -> str:
 <div class="card"><h2>角色泳道</h2>{role_lanes(result)}</div>
 <div class="card"><h2>交接链</h2>{handoff_list(result)}</div>
 <div class="card"><h2>发布前检查</h2>{checks_list(result)}
-<div class="notice warn">当前状态是“{esc(domain.STATUS_LABEL.get(result.get("status"), result.get("status")))}”。只有覆盖率到 100% 且冲突处理完毕，才适合进入执行评审。</div></div>
+<div class="notice {"warn" if result.get("status") != "merged" else ""}">{esc("当前已合并，可以进入执行评审。" if result.get("status") == "merged" else "当前状态是“" + str(domain.STATUS_LABEL.get(result.get("status"), result.get("status"))) + "”。只有覆盖率到 100% 且冲突处理完毕，才适合进入执行评审。")}</div></div>
 <div class="card"><h2>合并任务结果</h2>
 <form method="post" action="/jobs/{esc(job["id"])}/act"><input type="hidden" name="action" value="merge">
 <label for="merge-note">每行 <code>任务=结果</code><textarea id="merge-note" name="note" rows="7">{esc(prefilled)}</textarea></label>
