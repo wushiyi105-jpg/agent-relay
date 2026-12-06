@@ -36,7 +36,7 @@ class StoreTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_migration_is_versioned_and_adds_columns(self):
-        with self.store._conn() as conn:
+        with self.store._db() as conn:
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             record_columns = {row[1] for row in conn.execute("PRAGMA table_info(records)")}
             pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_pending)")}
@@ -46,16 +46,20 @@ class StoreTest(unittest.TestCase):
 
     def test_upgrades_legacy_records_table(self):
         legacy = Path(self.tmp.name) / "legacy.db"
-        with sqlite3.connect(legacy) as conn:
-            conn.execute(
-                "CREATE TABLE records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, "
-                "payload TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL)"
-            )
-            conn.execute(
-                "INSERT INTO records VALUES ('old', 'relay_job', '{}', '{}', '2026-01-01T00:00:00+00:00')"
-            )
+        conn = sqlite3.connect(legacy)
+        try:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, "
+                    "payload TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO records VALUES ('old', 'relay_job', '{}', '{}', '2026-01-01T00:00:00+00:00')"
+                )
+        finally:
+            conn.close()
         store = Store(legacy)
-        with store._conn() as conn:
+        with store._db() as conn:
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
         self.assertEqual(version, 2)
         self.assertEqual(store.get("old")["id"], "old")
@@ -75,7 +79,7 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(saved["api_key_saved"])
         self.assertNotIn("sk-test-secret", json.dumps(saved))
         self.assertEqual(self.store.get_api_key(), "sk-test-secret")
-        with self.store._conn() as conn:
+        with self.store._db() as conn:
             raw = conn.execute("SELECT value FROM settings WHERE key='api_key_ciphertext'").fetchone()[0]
         self.assertNotIn("sk-test-secret", raw)
         snapshot = self.store.config_snapshot()

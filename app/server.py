@@ -358,7 +358,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/audit":
             return self._send(200, audit_page())
         if path == "/api/health":
-            with STORE._conn() as conn:
+            with STORE._db() as conn:
                 version = conn.execute("SELECT MAX(version) AS version FROM schema_migrations").fetchone()["version"]
             return self._json(200, {"ok": True, "version": domain.VERSION, "schema": int(version or 0)})
         if path == "/api/jobs":

@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -63,8 +65,17 @@ class Store:
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        conn = self._conn()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init(self) -> None:
-        with self._conn() as conn:
+        with self._db() as conn:
             migrations.migrate(conn)
             conn.commit()
 
@@ -72,7 +83,7 @@ class Store:
     def save(self, kind: str, payload: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         rid = uuid.uuid4().hex[:12]
         now = _now()
-        with self._conn() as conn:
+        with self._db() as conn:
             conn.execute(
                 "INSERT INTO records (id, kind, payload, result, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -82,7 +93,7 @@ class Store:
         return self.get(rid)
 
     def update_result(self, rid: str, result: dict[str, Any]) -> dict[str, Any] | None:
-        with self._conn() as conn:
+        with self._db() as conn:
             conn.execute(
                 "UPDATE records SET result = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(result, ensure_ascii=False), _now(), rid),
@@ -91,12 +102,12 @@ class Store:
         return self.get(rid)
 
     def get(self, rid: str) -> dict[str, Any] | None:
-        with self._conn() as conn:
+        with self._db() as conn:
             row = conn.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
         return _public(row) if row else None
 
     def list(self, kind: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        with self._conn() as conn:
+        with self._db() as conn:
             if kind:
                 rows = conn.execute(
                     "SELECT * FROM records WHERE kind = ? ORDER BY COALESCE(updated_at, created_at) DESC LIMIT ?",
@@ -117,7 +128,7 @@ class Store:
 
     # ---- settings ---------------------------------------------------------
     def _settings_raw(self) -> dict[str, str]:
-        with self._conn() as conn:
+        with self._db() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
         return {row["key"]: row["value"] for row in rows}
 
@@ -173,7 +184,7 @@ class Store:
             updates["api_key_ciphertext"] = ""
         elif api_key.strip():
             updates["api_key_ciphertext"] = security.encrypt_secret(api_key.strip(), self.key_path)
-        with self._conn() as conn:
+        with self._db() as conn:
             for key, value in updates.items():
                 conn.execute(
                     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
@@ -208,7 +219,7 @@ class Store:
 
     def remote_attempts_today(self) -> int:
         today = datetime.now(timezone.utc).date().isoformat()
-        with self._conn() as conn:
+        with self._db() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS count FROM ai_pending "
                 "WHERE provider = 'byok' AND attempted_at IS NOT NULL AND substr(attempted_at, 1, 10) = ?",
@@ -236,7 +247,7 @@ class Store:
         rid = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc)
         expires = now + timedelta(seconds=ttl_seconds)
-        with self._conn() as conn:
+        with self._db() as conn:
             conn.execute(
                 "INSERT INTO ai_pending ("
                 "id, job_id, capability, payload, messages, preview, request_json, provider, model, "
@@ -266,7 +277,7 @@ class Store:
         return self.get_pending(rid, job_id)
 
     def get_pending(self, rid: str, job_id: str | None = None) -> dict[str, Any] | None:
-        with self._conn() as conn:
+        with self._db() as conn:
             if job_id:
                 row = conn.execute(
                     "SELECT * FROM ai_pending WHERE id = ? AND job_id = ?", (rid, job_id)
@@ -343,7 +354,7 @@ class Store:
         return pending
 
     def complete_pending(self, rid: str) -> None:
-        with self._conn() as conn:
+        with self._db() as conn:
             conn.execute(
                 "UPDATE ai_pending SET status='completed', finished_at=? WHERE id=?",
                 (_now(), rid),
@@ -351,7 +362,7 @@ class Store:
             conn.commit()
 
     def fail_pending(self, rid: str, error: str) -> None:
-        with self._conn() as conn:
+        with self._db() as conn:
             conn.execute(
                 "UPDATE ai_pending SET status='failed', error=?, finished_at=? WHERE id=?",
                 (error[:1000], _now(), rid),
@@ -359,7 +370,7 @@ class Store:
             conn.commit()
 
     def cancel_pending(self, rid: str, job_id: str) -> bool:
-        with self._conn() as conn:
+        with self._db() as conn:
             cursor = conn.execute(
                 "UPDATE ai_pending SET status='cancelled', finished_at=? "
                 "WHERE id=? AND job_id=? AND status='pending'",
@@ -369,7 +380,7 @@ class Store:
             return cursor.rowcount == 1
 
     def list_pending(self, job_id: str, limit: int = 10) -> list[dict[str, Any]]:
-        with self._conn() as conn:
+        with self._db() as conn:
             rows = conn.execute(
                 "SELECT id FROM ai_pending WHERE job_id = ? AND status='pending' "
                 "ORDER BY created_at DESC LIMIT ?",
@@ -392,7 +403,7 @@ class Store:
         output_tokens: int = 0,
     ) -> dict[str, Any]:
         rid = uuid.uuid4().hex[:12]
-        with self._conn() as conn:
+        with self._db() as conn:
             conn.execute(
                 "INSERT INTO ai_runs (id, job_id, capability, input, output, provider, model, "
                 "latency_ms, input_tokens, output_tokens, created_at) "
@@ -415,7 +426,7 @@ class Store:
         return self.get_run(rid)
 
     def get_run(self, rid: str) -> dict[str, Any] | None:
-        with self._conn() as conn:
+        with self._db() as conn:
             row = conn.execute("SELECT * FROM ai_runs WHERE id = ?", (rid,)).fetchone()
         if not row:
             return None
@@ -425,7 +436,7 @@ class Store:
         return data
 
     def list_runs(self, job_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        with self._conn() as conn:
+        with self._db() as conn:
             if job_id:
                 rows = conn.execute(
                     "SELECT * FROM ai_runs WHERE job_id = ? ORDER BY created_at DESC LIMIT ?",
@@ -445,7 +456,7 @@ class Store:
         return result
 
     def run_counts(self) -> dict[str, int]:
-        with self._conn() as conn:
+        with self._db() as conn:
             rows = conn.execute("SELECT provider, COUNT(*) AS count FROM ai_runs GROUP BY provider").fetchall()
         data = {row["provider"]: int(row["count"]) for row in rows}
         data["total"] = sum(data.values())
