@@ -5,8 +5,10 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
+from unittest import mock
 
 from app import ai, domain, model
+from app import store as store_module
 from app.store import Store
 
 
@@ -165,6 +167,116 @@ class AITest(unittest.TestCase):
         self.assertEqual(record["config_digest"], domain.digest(config))
         self.assertIn(request["endpoint"], record["preview"])
         self.assertIn(request["model"], record["preview"])
+
+    def test_preview_transaction_holds_snapshot_during_config_aba(self):
+        initial = self.store.config_snapshot()
+        read_done = threading.Event()
+        release = threading.Event()
+        original = store_module._settings_from_raw
+        result = {}
+
+        def blocked(raw, key_path):
+            settings = original(raw, key_path)
+            if threading.current_thread().name == "preview-read":
+                read_done.set()
+                if not release.wait(5):
+                    raise AssertionError("preview barrier timed out")
+            return settings
+
+        def build_preview():
+            try:
+                result["pending"] = ai.preview(self.store, self.job, "judge")
+            except Exception as exc:  # noqa: BLE001 - capture worker failure for assertion
+                result["error"] = exc
+
+        with mock.patch.object(store_module, "_settings_from_raw", side_effect=blocked):
+            thread = threading.Thread(target=build_preview, name="preview-read")
+            thread.start()
+            self.assertTrue(read_done.wait(5), "preview did not reach the barrier")
+            self.store.save_settings(
+                {
+                    "mode": "byok",
+                    "base_url": "https://b.example/v1",
+                    "model_name": "model-b",
+                    "timeout_seconds": "7",
+                    "max_output_tokens": "128",
+                    "daily_limit": "9",
+                },
+                api_key="sk-b",
+            )
+            self.store.save_settings(
+                {
+                    "mode": "byok",
+                    "base_url": initial["base_url"],
+                    "model_name": initial["model_name"],
+                    "timeout_seconds": str(initial["timeout_seconds"]),
+                    "max_output_tokens": str(initial["max_output_tokens"]),
+                    "daily_limit": str(initial["daily_limit"]),
+                },
+                api_key="sk-test",
+            )
+            self.assertNotEqual(self.store.config_snapshot()["generation"], initial["generation"])
+            self.assertEqual(self.store.config_snapshot()["key_fingerprint"], initial["key_fingerprint"])
+            release.set()
+            thread.join(5)
+            self.assertFalse(thread.is_alive(), "preview thread did not finish")
+
+        self.assertNotIn("error", result)
+        pending = result["pending"]["pending"]
+        request = pending["request_json"]
+        config = pending["config_snapshot"]
+        self.assertEqual(request["model"], initial["model_name"])
+        self.assertEqual(request["base_url"], initial["base_url"])
+        self.assertEqual(config["model_name"], initial["model_name"])
+        self.assertEqual(config["generation"], initial["generation"])
+        self.assertEqual(pending["config_digest"], domain.digest(config))
+        self.assertIn(request["endpoint"], pending["preview"])
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, pending)
+        self.assertEqual(SyntheticModel.calls, 0)
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
+
+    def test_config_change_between_tool_steps_blocks_next_send(self):
+        initial = self.store.config_snapshot()
+        pending = ai.preview(self.store, self.job, "judge")
+        first_request = pending["pending"]["request_json"]
+        outcome = ai.confirm(self.store, pending["pending"])
+        self.assertEqual(outcome["kind"], "pending")
+        self.assertEqual(SyntheticModel.calls, 1)
+        self.assertEqual(SyntheticModel.paths[0], "/v1/chat/completions")
+        sent = SyntheticModel.requests[0]
+        self.assertEqual(sent["model"], first_request["model"])
+        self.assertEqual(sent["messages"], first_request["messages"])
+        self.assertEqual(sent["max_tokens"], first_request["max_tokens"])
+
+        next_pending = outcome["pending"]
+        self.assertEqual(next_pending["step"], 1)
+        self.store.save_settings(
+            {
+                "mode": "byok",
+                "base_url": "https://b.example/v1",
+                "model_name": "model-b",
+                "timeout_seconds": "7",
+                "max_output_tokens": "128",
+                "daily_limit": "9",
+            },
+            api_key="sk-b",
+        )
+        self.store.save_settings(
+            {
+                "mode": "byok",
+                "base_url": initial["base_url"],
+                "model_name": initial["model_name"],
+                "timeout_seconds": str(initial["timeout_seconds"]),
+                "max_output_tokens": str(initial["max_output_tokens"]),
+                "daily_limit": str(initial["daily_limit"]),
+            },
+            api_key="sk-test",
+        )
+        with self.assertRaises(ValueError):
+            ai.confirm(self.store, next_pending)
+        self.assertEqual(SyntheticModel.calls, 1)
+        self.assertEqual(self.store.get_pending(next_pending["id"])["status"], "stale")
 
     def test_used_http_target_matches_confirmed_request(self):
         pending = ai.preview(self.store, self.job, "judge")
