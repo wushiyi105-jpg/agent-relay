@@ -65,7 +65,7 @@ def layout(title: str, body: str, active: str = "") -> str:
 <style>
 :root{{--ink:#172033;--muted:#64748b;--line:#dbe3ee;--paper:#f6f8fb;--card:#fff;--brand:#2563eb;--brand-dark:#1e40af;--ok:#047857;--warn:#a16207;--bad:#b91c1c;}}
 *{{box-sizing:border-box}}
-body{{margin:0;background:var(--paper);color:var(--ink);font:15px/1.65 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}}
+body{{margin:0;background:var(--paper);color:var(--ink);font:15px/1.65 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}}
 a{{color:var(--brand);text-decoration:none}} a:hover{{text-decoration:underline}}
 .site-header{{background:#0f172a;color:#e2e8f0;padding:10px 0}}
 .site-header .wrap{{max-width:1180px;margin:auto;padding:0 20px;display:flex;align-items:center;gap:22px;flex-wrap:wrap}}
@@ -85,10 +85,10 @@ a{{color:var(--brand);text-decoration:none}} a:hover{{text-decoration:underline}
 .badge-routed,.badge-merged,.badge-completed{{background:#d1fae5;color:var(--ok)}} .badge-partial,.badge-pending{{background:#fef3c7;color:var(--warn)}}
 .badge-blocked,.badge-failed,.badge-stale,.badge-expired{{background:#fee2e2;color:var(--bad)}}
 .badge-running{{background:#dbeafe;color:var(--brand-dark)}}
-table{{width:100%;border-collapse:collapse}} th,td{{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}} th{{font-size:12px;color:var(--muted);font-weight:700;text-transform:uppercase}}
+table{{width:100%;border-collapse:collapse;table-layout:fixed}} th,td{{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}} th{{font-size:12px;color:var(--muted);font-weight:700;text-transform:uppercase}}
 label{{display:block;margin:12px 0;font-weight:650}} input,textarea,select{{display:block;width:100%;margin-top:6px;padding:10px 11px;border:1px solid #cbd5e1;border-radius:9px;font:inherit;background:#fff;color:var(--ink)}}
 textarea{{resize:vertical}} small{{display:block;color:var(--muted);font-weight:400;margin-top:4px}}
-.btn{{display:inline-block;background:var(--brand);color:#fff;border:0;border-radius:9px;padding:10px 15px;margin:6px 8px 0 0;font:inherit;font-weight:650;cursor:pointer}} .btn:hover{{background:var(--brand-dark);text-decoration:none}}
+.btn{{display:inline-block;background:var(--brand);color:#fff;border:0;border-radius:9px;padding:10px 15px;margin:6px 8px 0 0;font:inherit;font-weight:650;cursor:pointer;max-width:100%}} .btn:hover{{background:var(--brand-dark);text-decoration:none}}
 .btn.secondary{{background:#475569}} .btn.ghost{{background:#eef2ff;color:var(--brand-dark)}} .btn.danger{{background:#b91c1c}}
 .btn-row{{display:flex;gap:8px;flex-wrap:wrap;align-items:center}}
 .check{{padding:9px 11px;border:1px solid var(--line);border-radius:10px;margin:7px 0;background:#f8fafc}} .check-pass{{border-left:4px solid var(--ok)}} .check-warn{{border-left:4px solid #d97706}} .check-block{{border-left:4px solid var(--bad)}}

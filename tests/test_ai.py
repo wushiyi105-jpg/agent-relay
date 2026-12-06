@@ -147,6 +147,7 @@ class AITest(unittest.TestCase):
         self.assertEqual(self.store.list_runs(self.job["id"]), [])
 
     def test_redirect_is_refused(self):
+        SyntheticModel.mode = "redirect"
         with self.assertRaises(model.ModelError):
             model.complete(
                 base_url=self.base + "/redirect",

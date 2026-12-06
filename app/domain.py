@@ -154,7 +154,7 @@ def _checks(result: dict[str, Any]) -> list[dict[str, str]]:
             "status": "pass" if not result["unassigned"] else "block",
             "detail": "所有任务均已匹配角色"
             if not result["unassigned"]
-            else "未分配：" + "、".join(task["name"] for task in result["unassigned"]),
+            else "未分配：" + "、".join(task["task"] for task in result["unassigned"]),
         },
         {
             "key": "conflicts",
