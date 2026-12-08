@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+- Make model planning the official core path: create saves a labelled local draft, BYOK model reads `task_specs`/roles, selects one owner per assignable task, and the program rejects omissions, unknown/repeated tasks, non-candidate owners and tasks with no eligible role.
+- Add `plan_source=model|manual|local-draft`, `authoritative`, resolved candidate lists, recomputed handoffs and a blocking plan check; local drafts cannot merge.
+- Commit the job route, `ai_runs` row and pending terminal state in one transaction; a write failure rolls back all three, and a late job/config change is rejected by the existing claim token and digest.
+- Add explicit manual-route POST with a visible non-model label; auto-create starts a `plan` pending only when BYOK is configured.
+- Default mode becomes BYOK; no configured model means the core route stays an explicit draft instead of quietly completing with local rules.
+- Add five plan tests: valid owner selection, invalid plan families, two model variants, no-model rejection, and write-interruption rollback/retry.
+- Update workbench, job detail, audit/run labels, export provenance, version footer, UI evidence and README/docs to 0.4.0.
+
 ## 0.3.0
 
 - Replace the one-shot tool payload with a bounded 4-step loop: the model chooses `read_job`, `read_observed_output` or `finish`.

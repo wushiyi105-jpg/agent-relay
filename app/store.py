@@ -14,7 +14,7 @@ from typing import Any
 from . import migrations, security
 
 DEFAULT_SETTINGS = {
-    "mode": "local",
+    "mode": "byok",
     "base_url": "https://api.openai.com/v1",
     "model_name": "gpt-4o-mini",
     "timeout_seconds": 20,
@@ -160,7 +160,8 @@ class Store:
         jobs = self.list(limit=500)
         merged = sum(1 for job in jobs if job["result"].get("status") == "merged")
         partial = sum(1 for job in jobs if job["result"].get("status") == "partial")
-        return {"jobs": len(jobs), "merged": merged, "partial": partial}
+        drafts = sum(1 for job in jobs if job["result"].get("status") == "draft")
+        return {"jobs": len(jobs), "merged": merged, "partial": partial, "drafts": drafts}
 
     # ---- settings ---------------------------------------------------------
     def _settings_raw(self) -> dict[str, str]:
@@ -180,7 +181,7 @@ class Store:
         api_key: str = "",
         clear_key: bool = False,
     ) -> dict[str, Any]:
-        mode = str(values.get("mode", "local")).strip()
+        mode = str(values.get("mode", "byok")).strip()
         if mode not in {"local", "byok"}:
             raise ValueError("模式只能是 local 或 byok")
         base_url = str(values.get("base_url", DEFAULT_SETTINGS["base_url"])).strip()
@@ -610,6 +611,76 @@ class Store:
             )
             if cursor.rowcount != 1:
                 raise ValueError("领取令牌已失效，不能提交结果")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return self.get_run(run_id)
+
+    def complete_plan_with_run(
+        self,
+        rid: str,
+        token: str,
+        expected_job_digest: str,
+        *,
+        payload: dict[str, Any],
+        output: dict[str, Any],
+        job_result: dict[str, Any],
+        model_name: str,
+        latency_ms: int,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> dict[str, Any]:
+        """Commit the model plan to the job and its run in one transaction."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM ai_pending WHERE id = ?", (rid,)).fetchone()
+            if not row or row["capability"] != "plan" or row["status"] != "running" or row["claim_token"] != token:
+                raise ValueError("领取令牌已失效，不能提交模型规划")
+            job_row = conn.execute("SELECT result FROM records WHERE id = ?", (row["job_id"],)).fetchone()
+            current = json.loads(job_row["result"]) if job_row else {}
+            current_job_digest = _digest(current) if job_row else ""
+            if (
+                not job_row
+                or current_job_digest != expected_job_digest
+                or current_job_digest != row["job_digest"]
+                or current.get("status") != "draft"
+                or current.get("plan_source") != "local-draft"
+            ):
+                raise ValueError("任务在模型调用期间已变化，模型规划不能覆盖当前路由")
+            run_id = uuid.uuid4().hex[:12]
+            conn.execute(
+                "INSERT INTO ai_runs (id, job_id, capability, input, output, provider, model, "
+                "latency_ms, input_tokens, output_tokens, created_at) "
+                "VALUES (?, ?, 'plan', ?, ?, 'byok', ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    row["job_id"],
+                    json.dumps(payload, ensure_ascii=False),
+                    json.dumps(output, ensure_ascii=False),
+                    model_name,
+                    max(0, latency_ms),
+                    max(0, input_tokens),
+                    max(0, output_tokens),
+                    _now(),
+                ),
+            )
+            cursor = conn.execute(
+                "UPDATE records SET result=?, updated_at=? WHERE id=?",
+                (json.dumps(job_result, ensure_ascii=False), _now(), row["job_id"]),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("任务不存在，模型规划不能提交")
+            cursor = conn.execute(
+                "UPDATE ai_pending SET status='completed', finished_at=? "
+                "WHERE id=? AND status='running' AND claim_token=?",
+                (_now(), rid, token),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("领取令牌已失效，不能提交模型规划")
             conn.commit()
         except Exception:
             conn.rollback()

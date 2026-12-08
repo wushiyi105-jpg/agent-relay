@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-relay"
-version = "0.3.0"
+version = "0.4.0"
 description = "多智能体分工、技能路由与交接工作台"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]

@@ -7,7 +7,7 @@ from typing import Any
 
 TITLE = "Agent Relay"
 TAGLINE = "把目标拆成角色任务，按技能路由，记录每一次交接与合并覆盖率。"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 KIND = "relay_job"
 CAPABILITIES = [
     {"key": "judge", "label": "判断", "hint": "判断交接链是否可进入执行"},
@@ -48,6 +48,7 @@ DEFAULT_TASKS = (
     "核对引用与措辞 | review"
 )
 STATUS_LABEL = {
+    "draft": "本地草稿",
     "routed": "已路由",
     "partial": "待补齐",
     "merged": "已合并",
@@ -141,7 +142,20 @@ def _metrics(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _checks(result: dict[str, Any]) -> list[dict[str, str]]:
+    source = result.get("plan_source", "local-draft")
+    source_status = "pass" if source == "model" else "warn"
+    source_detail = {
+        "model": "核心路由由模型规划，经本机按角色/技能校验",
+        "manual": "手工确认路由，未由模型规划；导出会保留此标记",
+        "local-draft": "仅本地规则草稿，核心路由尚未由模型完成",
+    }.get(source, "未知路由来源")
     checks = [
+        {
+            "key": "plan",
+            "label": "核心路由来源",
+            "status": "block" if source == "local-draft" else source_status,
+            "detail": source_detail,
+        },
         {
             "key": "goal",
             "label": "目标已填写",
@@ -230,23 +244,130 @@ def create(payload: dict[str, Any], existing: list[dict[str, Any]] | None = None
     result: dict[str, Any] = {
         "goal": _text(payload.get("goal"), "目标", 120),
         "roles": role_map,
+        "task_specs": tasks,
         "assignments": assignments,
         "unassigned": unassigned,
         "conflicts": conflicts,
         "handoffs": handoffs,
         "merged": {},
         "coverage": 0.0,
-        "status": "routed" if not unassigned and not conflicts else "partial",
-        "summary": "",
+        "status": "draft",
+        "plan_source": "local-draft",
+        "authoritative": False,
+        "summary": "本地规则草稿，核心路由尚未由模型规划",
         "checks": [],
         "created_at": _now(),
     }
     result["metrics"] = _metrics(result)
     result["checks"] = _checks(result)
     result["summary"] = (
-        f"{result['goal']}: {len(assignments)}/{len(tasks)} 已分配，"
-        f"{len(handoffs)} 次交接"
+        f"{result['goal']}: 本地草稿已识别 {len(assignments)}/{len(tasks)} 个可分配任务，"
+        "等待模型规划后成为正式路由"
     )
+    return result
+
+
+def _handoffs(assignments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    handoffs = []
+    for index in range(1, len(assignments)):
+        previous, current = assignments[index - 1], assignments[index]
+        if previous["owner"] != current["owner"]:
+            handoffs.append(
+                {
+                    "sequence": len(handoffs) + 1,
+                    "from": previous["owner"],
+                    "to": current["owner"],
+                    "task": current["task"],
+                    "skill": current["skill"],
+                    "after": previous["task"],
+                }
+            )
+    return handoffs
+
+
+def apply_plan(draft: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """Validate a model-proposed owner for every task and build the official route."""
+    specs = draft.get("task_specs") or []
+    roles = draft.get("roles") or {}
+    if not specs or not roles:
+        raise ValueError("草稿缺少任务或角色，不能应用模型规划")
+    raw_assignments = data.get("assignments")
+    if not isinstance(raw_assignments, list) or not raw_assignments:
+        raise ValueError("模型规划必须返回非空 assignments 数组")
+    chosen: dict[str, dict[str, Any]] = {}
+    for item in raw_assignments[:60]:
+        if not isinstance(item, dict):
+            raise TypeError("模型规划的 assignments 每一项必须是对象")
+        task = str(item.get("task", "")).strip()
+        owner = str(item.get("owner", "")).strip()
+        reason = str(item.get("reason", "")).strip()[:300]
+        if not task or not owner:
+            raise ValueError("模型规划的每一项必须包含 task 和 owner")
+        if task in chosen:
+            raise ValueError(f"模型规划重复分配任务：{task}")
+        chosen[task] = {"owner": owner, "reason": reason}
+
+    known = {item["name"] for item in specs}
+    extra = sorted(set(chosen) - known)
+    if extra:
+        raise ValueError("模型规划包含未知任务：" + "、".join(extra))
+
+    assignments: list[dict[str, Any]] = []
+    unassigned: list[dict[str, str]] = []
+    for spec in specs:
+        task, skill = spec["name"], spec["skill"]
+        candidates = [name for name, skills in roles.items() if skill in skills]
+        if not candidates:
+            if task in chosen:
+                raise ValueError(f"任务「{task}」没有具备技能「{skill}」的角色，模型不应指定负责人")
+            unassigned.append({"task": task, "skill": skill, "reason": "没有角色拥有该技能"})
+            continue
+        if task not in chosen:
+            raise ValueError(f"模型规划遗漏任务：{task}")
+        owner = chosen[task]["owner"]
+        if owner not in candidates:
+            raise ValueError(f"任务「{task}」的负责人「{owner}」不具备技能「{skill}」")
+        assignments.append(
+            {
+                "task": task,
+                "skill": skill,
+                "owner": owner,
+                "candidates": candidates,
+                "plan_reason": chosen[task]["reason"],
+            }
+        )
+
+    result = dict(draft)
+    result["assignments"] = assignments
+    result["unassigned"] = unassigned
+    result["conflicts"] = []
+    result["handoffs"] = _handoffs(assignments)
+    result["status"] = "routed" if not unassigned else "partial"
+    result["plan_source"] = "model"
+    result["plan_note"] = str(data.get("note", "")).strip()[:500]
+    result["planned_at"] = _now()
+    result["authoritative"] = True
+    result["summary"] = (
+        f"{result['goal']}: 模型规划 {len(assignments)}/{len(specs)} 项，"
+        f"{len(result['handoffs'])} 次交接"
+        + (f"；{result['plan_note']}" if result["plan_note"] else "")
+    )
+    result["metrics"] = _metrics(result)
+    result["checks"] = _checks(result)
+    return result
+
+
+def manual_route(draft: dict[str, Any]) -> dict[str, Any]:
+    """Explicitly accept the local route as a manual, non-model fallback."""
+    if draft.get("plan_source") != "local-draft" or draft.get("status") != "draft":
+        raise ValueError("只有本地草稿可以手工确认路由")
+    result = dict(draft)
+    result["plan_source"] = "manual"
+    result["authoritative"] = True
+    result["planned_at"] = _now()
+    result["status"] = "routed" if not result["unassigned"] and not result["conflicts"] else "partial"
+    result["summary"] = f"{result['goal']}: 手工确认本地路由（非模型规划）"
+    result["checks"] = _checks(result)
     return result
 
 
@@ -266,6 +387,8 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
     if action != "merge":
         raise ValueError("未知操作")
     result = dict(record["result"])
+    if result.get("status") == "draft" or result.get("plan_source") == "local-draft":
+        raise ValueError("核心路由还是本地草稿，必须先完成模型规划或显式确认手工路由")
     known = {item["task"] for item in result["assignments"]}
     supplied = _merge_lines(form.get("note", ""))
     unknown = sorted(set(supplied) - known)
@@ -304,6 +427,12 @@ def _coverage_from_output(result: dict[str, Any], output: str) -> dict[str, Any]
 def capability(result: dict[str, Any], key: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     payload = payload or {}
     if key == "judge":
+        if result.get("status") == "draft":
+            return {
+                "verdict": "blocked",
+                "reason": "核心路由尚未由模型规划，本地规则草稿不能判为可执行",
+                "evidence": [f"目标：{result['goal']}", "路由来源：local-draft"],
+            }
         blocking = []
         if result["unassigned"]:
             blocking.append(f"{len(result['unassigned'])} 个任务没有负责人")
@@ -386,12 +515,13 @@ def capability(result: dict[str, Any], key: str, payload: dict[str, Any] | None 
 
 def demo() -> dict[str, Any]:
     created = create({"goal": "竞品分析", "roles": DEFAULT_ROLES, "tasks": DEFAULT_TASKS})
+    confirmed = manual_route(created)
     merged = act(
-        {"result": created},
+        {"result": confirmed},
         "merge",
         {
             "note": "收集竞品资料=已收集 4 家\n整理对比矩阵=已完成\n"
             "撰写分析结论=已写\n核对引用与措辞=已复核"
         },
     )
-    return {"created": created, "action": merged}
+    return {"created": created, "manual": confirmed, "action": merged}

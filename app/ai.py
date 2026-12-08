@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import uuid
 from typing import Any
 
@@ -16,6 +17,11 @@ SYSTEM = (
     "不要 Markdown 代码围栏。"
 )
 INSTRUCTIONS = {
+    "plan": (
+        '最终返回 {"assignments":[{"task":"原任务名","owner":"角色名","reason":"一句话依据"}],'
+        '"note":"一句话"}。必须读取任务快照；每个有候选角色的任务必须且只能出现一次，'
+        "owner 必须来自该任务的 candidates；不得改写任务名、技能或角色名。"
+    ),
     "judge": (
         '最终返回 {"verdict":"ready|review|blocked","reason":"一句话依据",'
         '"evidence":["最多 4 条证据"]}。ready 只能在无未分配、无冲突且覆盖率已满时给出。'
@@ -68,6 +74,8 @@ def snapshot(result: dict[str, Any]) -> dict[str, Any]:
         "goal": result["goal"],
         "status": result["status"],
         "roles": result["roles"],
+        "task_specs": result.get("task_specs", []),
+        "plan_source": result.get("plan_source", "local-draft"),
         "assignments": result["assignments"],
         "unassigned": result["unassigned"],
         "conflicts": result["conflicts"],
@@ -142,7 +150,9 @@ def messages_for(
 
 
 def preview_text(result: dict[str, Any], capability: str, request: dict[str, Any]) -> str:
-    label = next(item["label"] for item in domain.CAPABILITIES if item["key"] == capability)
+    label = "模型规划路由" if capability == "plan" else next(
+        item["label"] for item in domain.CAPABILITIES if item["key"] == capability
+    )
     return (
         f"将把《{result['goal']}》的「{label}」拆成最多 {MAX_STEPS} 个只读步骤，"
         f"逐步发送到 {request['endpoint']}（基础地址 {request['base_url']}），"
@@ -172,8 +182,18 @@ def run_local(
     capability: str,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if capability == "plan":
+        raise AIError("核心路由规划必须使用模型，本地规则只能保留为草稿")
     output = domain.capability(job["result"], capability, payload or {})
-    output["_meta"] = {"provider": "local", "model": "", "authoritative": False, "tools": [], "tool_trace": []}
+    output["authoritative"] = False
+    output["_meta"] = {
+        "provider": "local",
+        "model": "",
+        "authoritative": False,
+        "local_rule_draft": True,
+        "tools": [],
+        "tool_trace": [],
+    }
     return store.save_run(job["id"], capability, payload or {}, output, provider="local")
 
 
@@ -184,7 +204,12 @@ def preview(store: Any, job: dict[str, Any], capability: str, payload: dict[str,
     context = store.preview_context(job["id"])
     job = context["job"]
     settings = context["settings"]
-    if settings["mode"] != "byok":
+    if capability == "plan":
+        if settings["mode"] != "byok" or not settings.get("_api_key"):
+            raise AIError("模型不可用：核心路由需要先在模型设置中配置并保存 BYOK Key")
+        if job["result"].get("status") != "draft":
+            raise AIError("只有本地草稿可以重新执行模型规划")
+    elif settings["mode"] != "byok":
         return {"kind": "run", "run": run_local(store, job, capability, payload)}
     messages = messages_for(capability, [], 0)
     request = request_for(settings, messages)
@@ -290,7 +315,10 @@ def parse_remote(
     job_result: dict[str, Any],
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return _parse_output(_extract_json(content), capability, job_result, payload or {})
+    data = _extract_json(content)
+    if capability == "plan":
+        return domain.apply_plan(job_result, data)
+    return _parse_output(data, capability, job_result, payload or {})
 
 
 def _trace_entry(step: int, action: str, observation: dict[str, Any]) -> dict[str, Any]:
@@ -326,6 +354,40 @@ def confirm(store: StorePort, pending: dict[str, Any], model_port: ModelPort | N
         if action == "finish":
             if not any(item.get("action") == "read_job" for item in trace):
                 raise AIError("模型未读取任务快照就尝试结束，已拒绝")
+            if pending["capability"] == "plan":
+                applied = domain.apply_plan(job["result"], step_data["result"])
+                output = {
+                    "assignments": applied["assignments"],
+                    "unassigned": applied["unassigned"],
+                    "plan_note": applied.get("plan_note", ""),
+                    "status": applied["status"],
+                    "plan_source": "model",
+                    "_meta": {
+                        "provider": "byok",
+                        "model": settings["model_name"],
+                        "input_tokens": response.input_tokens,
+                        "output_tokens": response.output_tokens,
+                        "latency_ms": response.latency_ms,
+                        "steps": step + 1,
+                        "tools": [item["tool"] for item in trace] + ["finish"],
+                        "tool_trace": trace,
+                    },
+                }
+                return {
+                    "kind": "run",
+                    "run": store.complete_plan_with_run(
+                        pending["id"],
+                        token,
+                        claimed["job_digest"],
+                        payload=pending["payload"],
+                        output=output,
+                        job_result=applied,
+                        model_name=settings["model_name"],
+                        latency_ms=response.latency_ms,
+                        input_tokens=response.input_tokens,
+                        output_tokens=response.output_tokens,
+                    ),
+                }
             output = _parse_output(step_data["result"], pending["capability"], job["result"], pending["payload"])
             output["_meta"] = {
                 "provider": "byok",
@@ -382,7 +444,7 @@ def confirm(store: StorePort, pending: dict[str, Any], model_port: ModelPort | N
             },
         )
         return {"kind": "pending", "pending": next_pending}
-    except (model.ModelError, AIError, ValueError) as exc:
+    except (model.ModelError, AIError, ValueError, TypeError, sqlite3.Error) as exc:
         store.fail_pending(pending["id"], token, str(exc))
         raise
 

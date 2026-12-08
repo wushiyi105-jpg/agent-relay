@@ -76,6 +76,11 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("角色泳道", raw)
         self.assertIn("researcher", raw)
+        self.assertIn("本地规则草稿", raw)
+        status, _, _ = self.request("POST", f"/jobs/{job_id}/act", {"action": "merge", "note": "收集资料=已收集"})
+        self.assertEqual(status, 400)
+        status, _, _ = self.request("POST", f"/jobs/{job_id}/manual")
+        self.assertEqual(status, 303)
         status, _, _ = self.request(
             "POST",
             f"/jobs/{job_id}/act",
@@ -89,10 +94,15 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         exported = json.loads(raw)
         self.assertFalse(exported["model_sent"])
+        self.assertEqual(exported["plan_source"], "manual")
         self.assertNotIn("api_key", raw)
         self.assertEqual(exported["job"]["result"]["status"], "merged")
 
     def test_local_ai_run_and_audit(self):
+        server.STORE.save_settings(
+            {"mode": "local", "base_url": "https://example.test/v1", "model_name": "demo"},
+            api_key="",
+        )
         job_id = self.create_job()
         status, headers, _ = self.request("POST", f"/ai/{job_id}/judge")
         self.assertEqual(status, 303)

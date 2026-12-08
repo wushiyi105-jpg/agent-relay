@@ -1,8 +1,8 @@
 """CI-only browser evidence for Agent Relay.
 
 Starts the real HTTP handler on an ephemeral port with a temporary SQLite file,
-creates a job through HTTP, runs the four local capabilities, and screenshots the
-same pages at desktop and mobile widths.
+drives the model-plan core path through the real create/pending/confirm pages,
+then runs the four capabilities and screenshots desktop and mobile widths.
 """
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ from app.store import Store
 
 
 class KeyboardModel(BaseHTTPRequestHandler):
-    """Ephemeral OpenAI-compatible endpoint for keyboard confirmation evidence."""
+    """Ephemeral OpenAI-compatible endpoint for plan, capabilities and keyboard evidence."""
 
     calls = 0
+    plan_choice = "first"
 
     def _json(self, code: int, payload: dict) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -37,17 +38,50 @@ class KeyboardModel(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    @classmethod
+    def payload_for(cls, task: str, observations: list[dict]) -> dict:
+        snapshot = next((item["result"] for item in observations if item["tool"] == "read_job"), {})
+        if task == "plan":
+            roles = snapshot.get("roles", {})
+            specs = snapshot.get("task_specs", [])
+            assignments = []
+            for spec in specs:
+                candidates = [name for name, skills in roles.items() if spec["skill"] in skills]
+                if not candidates:
+                    continue
+                owner = candidates[-1] if cls.plan_choice == "second" else candidates[0]
+                assignments.append({"task": spec["name"], "owner": owner, "reason": f"合成规划选择 {owner}"})
+            return {"assignments": assignments, "note": f"合成模型规划 {cls.plan_choice}"}
+        if task == "judge":
+            return {"verdict": "review", "reason": "键盘合成确认", "evidence": ["synthetic"]}
+        if task == "explain":
+            return {"narrative": "合成链路", "bottleneck": "researcher", "critical_path": ["a"], "findings": ["f"]}
+        if task == "generate":
+            return {
+                "checklist": ["c1", "c2", "c3", "c4"],
+                "handoffs": [
+                    {"from": "researcher", "to": "writer", "task": "b", "message": "m", "acceptance": "a"}
+                ],
+                "note": "合成草案",
+            }
+        return {"notes": ["合成观察"]}
+
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         type(self).calls += 1
         turn = json.loads(body["messages"][1]["content"])
-        if turn["tool_observations"]:
-            action = "finish"
-            result = {"verdict": "review", "reason": "键盘合成确认", "evidence": ["synthetic"]}
-        else:
+        task = turn["task"]
+        observations = turn["tool_observations"]
+        if not observations:
             action = "read_job"
             result = {}
+        elif task == "observe" and not any(item["tool"] == "read_observed_output" for item in observations):
+            action = "read_observed_output"
+            result = {}
+        else:
+            action = "finish"
+            result = type(self).payload_for(task, observations)
         content = json.dumps({"action": action, "arguments": {}, "result": result}, ensure_ascii=False)
         self._json(
             200,
@@ -86,6 +120,21 @@ def get(port: int, path: str) -> tuple[int, bytes]:
     status = response.status
     conn.close()
     return status, data
+
+
+def confirm_to_run(port: int, pending_id: str) -> str:
+    for _ in range(5):
+        status, headers, _ = post(port, f"/ai/pending/{pending_id}/confirm", {})
+        if status != 303:
+            raise AssertionError(f"confirm failed: {status}")
+        location = headers["Location"]
+        if "/ai/pending/" in location:
+            pending_id = location.rsplit("/", 1)[-1]
+            continue
+        if "run=" not in location:
+            raise AssertionError(f"confirm did not produce a run: {location}")
+        return urllib.parse.parse_qs(urllib.parse.urlparse(location).query)["run"][0]
+    raise AssertionError("模型没有在 4 步内结束")
 
 
 def capture(page, base: str, path: str, filename: str, out: Path, width: int, manifest: list[dict]) -> None:
@@ -170,11 +219,18 @@ def keyboard_flow(page, base: str, out: Path, manifest: list[dict]) -> dict:
     goal = tab_until(page, lambda item: item["id"] == "goal", "目标输入框")
     page.keyboard.insert_text("键盘主流程演示")
     snap_current(page, "/jobs/new", "16-keyboard-new-form-1280.png", out, manifest)
-    submit = tab_until(page, lambda item: item["text"] == "创建并保存", "创建按钮")
+    submit = tab_until(page, lambda item: item["text"] == "创建并进入模型规划", "创建按钮")
     page.keyboard.press("Enter")
-    page.wait_for_url(re.compile(r".*/jobs/[a-f0-9]{12}"), timeout=5000)
     page.wait_for_load_state("networkidle")
-    job_id = page.url.rsplit("/", 1)[-1]
+    plan_info = None
+    pending = re.search(r"/ai/pending/([a-f0-9]{12})", page.url)
+    if pending:
+        plan_info = keyboard_confirm(page, base, pending.group(1), out, manifest)
+        job_id = plan_info["job_id"]
+        page.goto(base + f"/jobs/{job_id}", wait_until="networkidle")
+    else:
+        page.wait_for_url(re.compile(r".*/jobs/[a-f0-9]{12}"), timeout=5000)
+        job_id = page.url.rsplit("/", 1)[-1]
     snap_current(page, f"/jobs/{job_id}", "17-keyboard-job-detail-1280.png", out, manifest)
 
     status, raw = get(base_port(base), f"/api/jobs/{job_id}")
@@ -219,6 +275,7 @@ def keyboard_flow(page, base: str, out: Path, manifest: list[dict]) -> dict:
         "form_goal": goal["id"],
         "form_submit": submit["text"],
         "job_id": job_id,
+        "plan": plan_info,
         "merge": merge["text"],
         "export": download.suggested_filename,
         "export_sha256": hashlib.sha256(export_data).hexdigest(),
@@ -241,11 +298,13 @@ def keyboard_confirm(page, base: str, pending_id: str, out: Path, manifest: list
     page.wait_for_url(re.compile(r".*/jobs/[a-f0-9]{12}\?run=[a-f0-9]{12}"), timeout=10000)
     page.wait_for_load_state("networkidle")
     run_id = urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query)["run"][0]
+    job_id = re.search(r"/jobs/([a-f0-9]{12})", page.url).group(1)
     snap_current(page, page.url.replace(base, ""), "19-keyboard-run-1280.png", out, manifest)
     return {
         "first_button": first["text"],
         "second_button": second["text"],
         "run_id": run_id,
+        "job_id": job_id,
         "synthetic_model_calls": KeyboardModel.calls,
         "real_model_sent": False,
     }
@@ -272,6 +331,17 @@ def main() -> None:
     model_base = f"http://127.0.0.1:{model_httpd.server_port}/v1"
     manifest: list[dict] = []
     try:
+        server.STORE.save_settings(
+            {
+                "mode": "byok",
+                "base_url": model_base,
+                "model_name": "synthetic-ui-model",
+                "timeout_seconds": "10",
+                "max_output_tokens": "256",
+                "daily_limit": "80",
+            },
+            api_key="sk-synthetic-ui-only",
+        )
         status, headers, _ = post(
             port,
             "/jobs/create",
@@ -281,32 +351,39 @@ def main() -> None:
                 "tasks": "收集竞品资料 | search\n整理对比矩阵 | read\n撰写分析结论 | write\n核对引用与措辞 | review",
             },
         )
-        if status != 303:
-            raise AssertionError(f"create failed: {status}")
-        job_id = headers["Location"].rsplit("/", 1)[-1]
-        status, raw = get(port, f"/api/jobs/{job_id}")
-        if status != 200:
-            raise AssertionError("job API failed")
-        job = json.loads(raw)
-        note = "\n".join(f'{item["task"]}=已完成' for item in job["result"]["assignments"])
-        status, _, _ = post(port, f"/jobs/{job_id}/act", {"action": "merge", "note": note})
-        if status != 303:
-            raise AssertionError("merge failed")
-        runs = {}
-        for capability in ("judge", "explain", "generate"):
-            status, headers, _ = post(port, f"/ai/{job_id}/{capability}", {})
-            if status != 303:
-                raise AssertionError(f"{capability} failed")
-            runs[capability] = urllib.parse.parse_qs(urllib.parse.urlparse(headers["Location"]).query)["run"][0]
-        status, headers, _ = post(port, f"/ai/{job_id}/observe", {"output": note})
-        if status != 303:
-            raise AssertionError("observe failed")
-        runs["observe"] = urllib.parse.parse_qs(urllib.parse.urlparse(headers["Location"]).query)["run"][0]
-
+        if status != 303 or "/ai/pending/" not in headers["Location"]:
+            raise AssertionError(f"create did not start model planning: {status} {headers.get('Location')}")
+        pending_id = headers["Location"].rsplit("/", 1)[-1]
+        pending_initial = server.STORE.get_pending(pending_id)
+        if not pending_initial or pending_initial["capability"] != "plan":
+            raise AssertionError("planning pending missing")
+        job_id = pending_initial["job_id"]
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             context = browser.new_context(accept_downloads=True, device_scale_factor=1, locale="zh-CN")
             page = context.new_page()
+            capture(page, base, f"/ai/pending/{pending_id}", "14-pending-step-1280.png", out, 1280, manifest)
+            capture(page, base, f"/ai/pending/{pending_id}", "15-pending-step-390.png", out, 390, manifest)
+            plan_run = confirm_to_run(port, pending_id)
+            page.goto(base + f"/jobs/{job_id}", wait_until="networkidle")
+            status, raw = get(port, f"/api/jobs/{job_id}")
+            if status != 200:
+                raise AssertionError("job API failed")
+            job = json.loads(raw)
+            if job["result"]["plan_source"] != "model":
+                raise AssertionError("model plan did not become authoritative")
+            note = "\n".join(f'{item["task"]}=已完成' for item in job["result"]["assignments"])
+            status, _, _ = post(port, f"/jobs/{job_id}/act", {"action": "merge", "note": note})
+            if status != 303:
+                raise AssertionError("merge failed")
+            runs = {"plan": plan_run}
+            for capability in ("judge", "explain", "generate", "observe"):
+                form = {"output": note} if capability == "observe" else {}
+                status, headers, _ = post(port, f"/ai/{job_id}/{capability}", form)
+                if status != 303 or "/ai/pending/" not in headers["Location"]:
+                    raise AssertionError(f"{capability} did not start a model step")
+                capability_pending = headers["Location"].rsplit("/", 1)[-1]
+                runs[capability] = confirm_to_run(port, capability_pending)
             capture(page, base, "/", "01-workbench-1280.png", out, 1280, manifest)
             capture(page, base, "/jobs/new", "02-new-job-1280.png", out, 1280, manifest)
             capture(page, base, f"/jobs/{job_id}", "03-job-detail-1280.png", out, 1280, manifest)
@@ -320,28 +397,45 @@ def main() -> None:
             capture(page, base, f"/jobs/{job_id}", "11-job-detail-768.png", out, 768, manifest)
             capture(page, base, "/jobs/new", "12-new-job-768.png", out, 768, manifest)
             keyboard = keyboard_flow(page, base, out, manifest)
-            server.STORE.save_settings(
-                {
-                    "mode": "byok",
-                    "base_url": model_base,
-                    "model_name": "synthetic-ui-model",
-                    "timeout_seconds": "10",
-                    "max_output_tokens": "256",
-                    "daily_limit": "5",
-                },
-                api_key="sk-synthetic-ui-only",
-            )
-            status, headers, _ = post(port, f"/ai/{job_id}/judge", {})
-            if status != 303 or "/ai/pending/" not in headers["Location"]:
-                raise AssertionError("pending preview failed")
-            pending_id = headers["Location"].rsplit("/", 1)[-1]
-            pending_initial = server.STORE.get_pending(pending_id)
-            capture(page, base, f"/ai/pending/{pending_id}", "14-pending-step-1280.png", out, 1280, manifest)
-            capture(page, base, f"/ai/pending/{pending_id}", "15-pending-step-390.png", out, 390, manifest)
-            keyboard_confirm_info = keyboard_confirm(page, base, pending_id, out, manifest)
+            keyboard_confirm_info = keyboard.get("plan")
             context.close()
             browser.close()
 
+        def variant(choice: str) -> dict:
+            KeyboardModel.plan_choice = choice
+            status, headers, _ = post(
+                port,
+                "/jobs/create",
+                {
+                    "goal": f"冲突裁决 {choice}",
+                    "roles": "researcher: search\nwriter: search",
+                    "tasks": "收集资料 | search\n核对资料 | search",
+                },
+            )
+            if status != 303 or "/ai/pending/" not in headers["Location"]:
+                raise AssertionError("variant create did not start model planning")
+            variant_pending = headers["Location"].rsplit("/", 1)[-1]
+            variant_job_id = server.STORE.get_pending(variant_pending)["job_id"]
+            variant_run = confirm_to_run(port, variant_pending)
+            variant_job = server.STORE.get(variant_job_id)
+            return {
+                "choice": choice,
+                "job_id": variant_job_id,
+                "run": variant_run,
+                "owners": [item["owner"] for item in variant_job["result"]["assignments"]],
+                "plan_source": variant_job["result"]["plan_source"],
+            }
+
+        first_variant = variant("first")
+        second_variant = variant("second")
+        KeyboardModel.plan_choice = "first"
+        if first_variant["owners"] == second_variant["owners"]:
+            raise AssertionError("two model plan responses did not produce different owners")
+
+        status, raw = get(port, f"/api/jobs/{job_id}")
+        job = json.loads(raw)
+        if job["result"]["status"] != "merged" or job["result"]["coverage"] != 1:
+            raise AssertionError("main job did not merge after model plan")
         status, data = get(port, f"/jobs/{job_id}/export")
         if status != 200:
             raise AssertionError("export failed")
@@ -350,6 +444,8 @@ def main() -> None:
         exported = json.loads(data)
         if "sk-" in data.decode("utf-8", errors="ignore"):
             raise AssertionError("export leaked a key-like string")
+        if not exported["model_sent"] or not exported["authoritative"]:
+            raise AssertionError("export did not preserve model plan provenance")
         manifest.append(
             {
                 "file": export.name,
@@ -365,7 +461,7 @@ def main() -> None:
             raise AssertionError("mobile export failed")
         report = {
             "product": "Agent Relay",
-            "version": "0.3.0",
+            "version": server.domain.VERSION,
             "job_id": job_id,
             "runs": runs,
             "files": manifest,
@@ -378,9 +474,21 @@ def main() -> None:
             "tablet_768": True,
             "keyboard_flow": keyboard,
             "keyboard_confirm": keyboard_confirm_info,
+            "core_plan": {
+                "run": plan_run,
+                "plan_source": job["result"]["plan_source"],
+                "authoritative": job["result"]["authoritative"],
+                "owners": [item["owner"] for item in job["result"]["assignments"]],
+                "handoffs": len(job["result"]["handoffs"]),
+                "plan_note": job["result"].get("plan_note", ""),
+                "variant_first": first_variant,
+                "variant_second": second_variant,
+                "variants_differ": True,
+            },
             "pending_preview": {
                 "id": pending_id,
                 "status": pending_initial["status"],
+                "capability": pending_initial["capability"],
                 "step": pending_initial["step"],
                 "endpoint": pending_initial["request_json"]["endpoint"],
                 "model": pending_initial["request_json"]["model"],

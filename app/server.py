@@ -134,19 +134,24 @@ def job_rows(jobs: list[dict[str, Any]]) -> str:
     return f'<div class="job-list">{"".join(items)}</div>'
 
 
+def capability_label(key: str) -> str:
+    if key == "plan":
+        return "模型规划路由"
+    return next((item["label"] for item in domain.CAPABILITIES if item["key"] == key), key)
+
+
 def workbench_page() -> str:
     jobs = STORE.list(domain.KIND) if STORE else []
-    counts = STORE.counts() if STORE else {"jobs": 0, "merged": 0, "partial": 0}
-    runs = STORE.run_counts() if STORE else {"total": 0}
+    counts = STORE.counts() if STORE else {"jobs": 0, "merged": 0, "partial": 0, "drafts": 0}
     body = f'''
 <section class="hero"><div><h1>把一次多智能体协作说清楚</h1>
-<p>{esc(domain.TAGLINE)} 工作台显示当前路由、交接和结果覆盖率；AI 只做判断、解释、生成和观察，不替你执行任务。</p></div>
+<p>{esc(domain.TAGLINE)} 工作台显示当前路由、交接和结果覆盖率；核心路由由模型规划，本地规则只保留明确草稿，不替你执行任务。</p></div>
 <a class="btn" href="/jobs/new">新建接力任务</a></section>
 <div class="grid">
 <div class="stat"><b>{counts["jobs"]}</b><span>接力任务</span></div>
 <div class="stat"><b>{counts["merged"]}</b><span>已合并</span></div>
+<div class="stat"><b>{counts.get("drafts", 0)}</b><span>待模型规划</span></div>
 <div class="stat"><b>{counts["partial"]}</b><span>待补齐</span></div>
-<div class="stat"><b>{runs["total"]}</b><span>AI 运行记录</span></div>
 </div>
 <div class="card"><h2>最近任务</h2>{job_rows(jobs[:12])}</div>
 <div class="card"><h2>四项能力如何落地</h2>
@@ -164,9 +169,9 @@ def new_page() -> str:
         render_field(field, domain.DEFAULT_ROLES if field["name"] == "roles" else domain.DEFAULT_TASKS if field["name"] == "tasks" else "")
         for field in domain.FIELDS
     )
-    body = f'''<section class="hero"><div><h1>新建接力任务</h1><p>角色声明技能，任务声明所需技能；本机按技能路由并计算跨角色交接。至少一个角色、一个任务。</p></div></section>
-<div class="card"><form method="post" action="/jobs/create">{fields}<div class="btn-row"><button class="btn" type="submit">创建并保存</button><a class="btn ghost" href="/">取消</a></div></form></div>
-<div class="notice">格式示例：<code>researcher: search,read</code>；<code>收集资料 | search</code>。路由冲突不会自动算通过，会保留为待裁决项。</div>'''
+    body = f'''<section class="hero"><div><h1>新建接力任务</h1><p>角色声明技能，任务声明所需技能；保存后由模型读取任务快照并规划唯一的角色负责人与交接链。未配置模型时只保存为明确草稿。</p></div></section>
+<div class="card"><form method="post" action="/jobs/create">{fields}<div class="btn-row"><button class="btn" type="submit">创建并进入模型规划</button><a class="btn ghost" href="/">取消</a></div></form></div>
+<div class="notice">格式示例：<code>researcher: search,read</code>；<code>收集资料 | search</code>。本地规则只生成草稿并标注，不把草稿当成已完成的模型路由。</div>'''
     return layout("新建接力", body, "new")
 
 
@@ -210,7 +215,7 @@ def run_rows(runs: list[dict[str, Any]], show_job: bool = False) -> str:
         return '<div class="empty">还没有 AI 运行记录。</div>'
     items = []
     for run in runs:
-        label = next((item["label"] for item in domain.CAPABILITIES if item["key"] == run["capability"]), run["capability"])
+        label = capability_label(run["capability"])
         job = f'<a class="run-job" href="/jobs/{esc(run["job_id"])}">任务 {esc(run["job_id"])}</a>' if show_job else ""
         items.append(
             f'<div class="run-item"><b><a href="/ai/runs/{esc(run["id"])}">{esc(label)}</a></b>'
@@ -223,23 +228,47 @@ def run_rows(runs: list[dict[str, Any]], show_job: bool = False) -> str:
 def job_page(job: dict[str, Any]) -> str:
     result = job["result"]
     assignments = result["assignments"]
+    draft = result.get("status") == "draft"
     prefilled = "\n".join(f'{item["task"]}={result.get("merged", {}).get(item["task"], "")}' for item in assignments)
-    capabilities = "".join(
-        f'<form method="post" action="/ai/{esc(job["id"])}/{esc(item["key"])}" style="display:inline">'
-        f'<button class="btn {"secondary" if item["key"] == "observe" else ""}" type="submit">{esc(item["label"])}</button></form>'
-        for item in domain.CAPABILITIES
-    )
-    observe_form = (
-        f'<form method="post" action="/ai/{esc(job["id"])}/observe">'
-        f'<label for="observe-output">观察：粘贴任务回填（每行 任务=结果）'
-        f'<textarea id="observe-output" name="output" rows="5" placeholder="收集竞品资料=已收集 4 家"></textarea>'
-        f'<small>本地规则只识别已知任务名；未知任务、缺失任务和空结果不会被算作已覆盖。</small></label>'
-        f'<button class="btn secondary" type="submit">观察并重算覆盖率</button></form>'
-    )
+    plan_source = result.get("plan_source", "local-draft")
+    source_notice = {
+        "model": "核心路由由模型规划，负责人和交接链已经按角色/技能校验。",
+        "manual": "核心路由是手工确认的本地规则结果，不是模型规划；导出会保留 manual 标记。",
+        "local-draft": "当前只是本地规则草稿。配置 BYOK 后执行模型规划，或显式确认手工路由，才能合并结果。",
+    }.get(plan_source, "未知路由来源。")
+    if draft:
+        plan_card = f'''<div class="notice bad">{esc(source_notice)}</div>
+<div class="btn-row"><form method="post" action="/ai/{esc(job["id"])}/plan"><button class="btn" type="submit">模型规划路由</button></form>
+<form method="post" action="/jobs/{esc(job["id"])}/manual"><button class="btn secondary" type="submit">显式确认手工路由</button></form></div>'''
+        capabilities = ""
+        observe_form = ""
+    else:
+        plan_card = f'<div class="notice {"warn" if plan_source == "manual" else ""}">{esc(source_notice)}</div>'
+        capabilities = "".join(
+            f'<form method="post" action="/ai/{esc(job["id"])}/{esc(item["key"])}" style="display:inline">'
+            f'<button class="btn {"secondary" if item["key"] == "observe" else ""}" type="submit">{esc(item["label"])}</button></form>'
+            for item in domain.CAPABILITIES
+        )
+        observe_form = (
+            f'<form method="post" action="/ai/{esc(job["id"])}/observe">'
+            f'<label for="observe-output">观察：粘贴任务回填（每行 任务=结果）'
+            f'<textarea id="observe-output" name="output" rows="5" placeholder="收集竞品资料=已收集 4 家"></textarea>'
+            f'<small>本地规则只识别已知任务名；未知任务、缺失任务和空结果不会被算作已覆盖。</small></label>'
+            f'<button class="btn secondary" type="submit">观察并重算覆盖率</button></form>'
+        )
     runs = STORE.list_runs(job["id"], limit=8) if STORE else []
+    merge_card = (
+        '<div class="notice warn">先完成模型规划或显式确认手工路由，再合并任务结果。</div>'
+        if draft
+        else f'''<form method="post" action="/jobs/{esc(job["id"])}/act"><input type="hidden" name="action" value="merge">
+<label for="merge-note">每行 <code>任务=结果</code><textarea id="merge-note" name="note" rows="7">{esc(prefilled)}</textarea></label>
+<button class="btn" type="submit">合并并重算覆盖率</button></form>
+{f'<div class="notice bad">未知任务：{esc("、".join(result.get("unknown_results", [])))}</div>' if result.get("unknown_results") else ""}'''
+    )
     body = f'''<section class="hero"><div><h1>{esc(result["goal"])}</h1>
-<div class="row">{badge(result.get("status", "partial"))}<span class="small muted">任务 {esc(job["id"])} · 创建于 {esc(job["created_at"])}</span></div></div>
+<div class="row">{badge(result.get("status", "partial"))}<span class="small muted">任务 {esc(job["id"])} · 创建于 {esc(job["created_at"])} · 规划来源 {esc(plan_source)}</span></div></div>
 <div class="btn-row"><a class="btn ghost" href="/">返回工作台</a><a class="btn ghost" href="/jobs/{esc(job["id"])}/export">导出 JSON</a></div></section>
+<div class="card"><h2>核心路由</h2>{plan_card}</div>
 <div class="grid">
 <div class="stat"><b>{esc(result.get("metrics", {}).get("roles", 0))}</b><span>角色</span></div>
 <div class="stat"><b>{esc(result.get("metrics", {}).get("assigned", 0))}/{esc(result.get("metrics", {}).get("tasks", 0))}</b><span>已分配任务</span></div>
@@ -249,16 +278,12 @@ def job_page(job: dict[str, Any]) -> str:
 <div class="card"><h2>角色泳道</h2>{role_lanes(result)}</div>
 <div class="card"><h2>交接链</h2>{handoff_list(result)}</div>
 <div class="card"><h2>发布前检查</h2>{checks_list(result)}
-<div class="notice {"warn" if result.get("status") != "merged" else ""}">{esc("当前已合并，可以进入执行评审。" if result.get("status") == "merged" else "当前状态是“" + str(domain.STATUS_LABEL.get(result.get("status"), result.get("status"))) + "”。只有覆盖率到 100% 且冲突处理完毕，才适合进入执行评审。")}</div></div>
-<div class="card"><h2>合并任务结果</h2>
-<form method="post" action="/jobs/{esc(job["id"])}/act"><input type="hidden" name="action" value="merge">
-<label for="merge-note">每行 <code>任务=结果</code><textarea id="merge-note" name="note" rows="7">{esc(prefilled)}</textarea></label>
-<button class="btn" type="submit">合并并重算覆盖率</button></form>
-{f'<div class="notice bad">未知任务：{esc("、".join(result.get("unknown_results", [])))}</div>' if result.get("unknown_results") else ""}</div>
+<div class="notice {"warn" if result.get("status") != "merged" else ""}">{esc("当前已合并，可以进入执行评审。" if result.get("status") == "merged" else "当前状态是“" + str(domain.STATUS_LABEL.get(result.get("status"), result.get("status"))) + "”。只有模型规划完成、覆盖率到 100% 且缺口处理完毕，才适合进入执行评审。")}</div></div>
+<div class="card"><h2>合并任务结果</h2>{merge_card}</div>
 <div class="card"><h2>AI 能力</h2>
-<p class="muted small">默认本地确定性规则；切到 BYOK 后模型按最多 4 步选择只读工具，每一步都展示完整消息并单独确认，确认前不联网。</p>
+<p class="muted small">核心路由先由模型规划；判断、解释、生成、观察在正式路由上运行。每一步都展示完整消息并单独确认，确认前不联网。</p>
 <div class="btn-row">{capabilities}</div>
-<h3>观察回填</h3>{observe_form}
+<h3>观察回填</h3>{observe_form or '<p class="muted small">完成正式路由后可用。</p>'}
 <h3>最近运行</h3>{run_rows(runs)}</div>'''
     return layout(result["goal"], body, "workbench")
 
@@ -266,11 +291,11 @@ def job_page(job: dict[str, Any]) -> str:
 def settings_page(error: str = "", saved: bool = False) -> str:
     settings = STORE.get_settings() if STORE else {"mode": "local"}
     key_status = "已保存 Key（只显示指纹）" if settings.get("api_key_saved") else "未保存 Key"
-    body = f'''<section class="hero"><div><h1>模型设置</h1><p>本地模式不发任何网络请求。BYOK 模式使用 OpenAI 兼容端点，按最多 4 步逐次展示并确认；Key 由服务端加密保存，页面不返回明文。</p></div></section>
+    body = f'''<section class="hero"><div><h1>模型设置</h1><p>核心路由规划只通过 BYOK 模型完成；本地模式不发请求，只生成明确标注的草稿。BYOK 使用 OpenAI 兼容端点，按最多 4 步逐次展示并确认，Key 由服务端加密保存，页面不返回明文。</p></div></section>
 {f'<div class="notice bad">{esc(error)}</div>' if error else ""}
 {'<div class="notice">设置已保存。</div>' if saved else ""}
 <div class="card"><form method="post" action="/ai/settings">
-<label for="mode">模式<select id="mode" name="mode"><option value="local"{" selected" if settings["mode"] == "local" else ""}>本地确定性规则</option><option value="byok"{" selected" if settings["mode"] == "byok" else ""}>BYOK 模型</option></select></label>
+<label for="mode">模式<select id="mode" name="mode"><option value="byok"{" selected" if settings["mode"] == "byok" else ""}>BYOK 模型（核心路由）</option><option value="local"{" selected" if settings["mode"] == "local" else ""}>本地草稿（非模型）</option></select></label>
 <label for="base_url">模型端点<input id="base_url" name="base_url" value="{esc(settings["base_url"])}" placeholder="https://api.openai.com/v1"></label>
 <label for="model_name">模型名<input id="model_name" name="model_name" value="{esc(settings["model_name"])}" placeholder="gpt-4o-mini"></label>
 <label for="api_key">API Key<input id="api_key" name="api_key" type="password" autocomplete="new-password" placeholder="{esc(key_status)}"><small>{esc(key_status)}；留空表示保留已保存 Key。</small></label>
@@ -285,7 +310,7 @@ def settings_page(error: str = "", saved: bool = False) -> str:
 
 
 def pending_page(pending: dict[str, Any]) -> str:
-    label = next((item["label"] for item in domain.CAPABILITIES if item["key"] == pending["capability"]), pending["capability"])
+    label = capability_label(pending["capability"])
     message = json.dumps(pending["messages"], ensure_ascii=False, indent=2)
     request = pending["request_json"]
     config = pending["config_snapshot"]
@@ -309,7 +334,7 @@ def pending_page(pending: dict[str, Any]) -> str:
 
 
 def run_page(run: dict[str, Any]) -> str:
-    label = next((item["label"] for item in domain.CAPABILITIES if item["key"] == run["capability"]), run["capability"])
+    label = capability_label(run["capability"])
     output = json.dumps(run["output"], ensure_ascii=False, indent=2)
     input_text = json.dumps(run["input"], ensure_ascii=False, indent=2)
     meta = run["output"].get("_meta", {})
@@ -340,12 +365,15 @@ def error_page(message: str) -> str:
 
 
 def export_payload(job: dict[str, Any]) -> dict[str, Any]:
+    runs = STORE.list_runs(job["id"], limit=200) if STORE else []
     return {
         "product": domain.TITLE,
         "version": domain.VERSION,
         "job": job,
-        "runs": STORE.list_runs(job["id"], limit=200) if STORE else [],
-        "model_sent": False,
+        "runs": runs,
+        "plan_source": job["result"].get("plan_source", "local-draft"),
+        "authoritative": bool(job["result"].get("authoritative")),
+        "model_sent": any(run.get("provider") == "byok" for run in runs),
     }
 
 
@@ -437,6 +465,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/jobs/create":
                 result = domain.create(form, existing=STORE.list(domain.KIND, limit=500))
                 job = STORE.save(domain.KIND, form, result)
+                settings = STORE.get_settings()
+                if settings.get("mode") == "byok" and settings.get("api_key_saved"):
+                    try:
+                        outcome = ai_service().preview(job, "plan")
+                    except ai.AIError:
+                        return self._redirect(f"/jobs/{job['id']}")
+                    return self._redirect(f"/ai/pending/{outcome['pending']['id']}")
+                return self._redirect(f"/jobs/{job['id']}")
+            match = re.fullmatch(r"/jobs/([a-f0-9]{12})/manual", path)
+            if match:
+                job = STORE.get(match.group(1))
+                if not job:
+                    raise ValueError("任务不存在")
+                result = domain.manual_route(job["result"])
+                STORE.update_result(job["id"], result)
                 return self._redirect(f"/jobs/{job['id']}")
             match = re.fullmatch(r"/jobs/([a-f0-9]{12})/act", path)
             if match:
@@ -447,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = domain.act(job, action, form)
                 STORE.update_result(job["id"], result)
                 return self._redirect(f"/jobs/{job['id']}")
-            match = re.fullmatch(r"/ai/([a-f0-9]{12})/(judge|explain|generate|observe)", path)
+            match = re.fullmatch(r"/ai/([a-f0-9]{12})/(plan|judge|explain|generate|observe)", path)
             if match:
                 job = STORE.get(match.group(1))
                 if not job:

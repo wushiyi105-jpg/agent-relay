@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -15,6 +16,7 @@ from app.store import Store
 class SyntheticModel(BaseHTTPRequestHandler):
     calls = 0
     mode = "ok"
+    plan_choice = "first"
     actions: ClassVar[list[str]] = []
     requests: ClassVar[list[dict]] = []
     paths: ClassVar[list[str]] = []
@@ -62,10 +64,10 @@ class SyntheticModel(BaseHTTPRequestHandler):
                     result = {}
                 else:
                     action = "finish"
-                    result = self.final_payload(task)
+                    result = self.final_payload(task, observations)
             else:
                 action = "finish"
-                result = self.final_payload(task)
+                result = self.final_payload(task, observations)
             type(self).actions.append(action)
             content = json.dumps({"action": action, "arguments": {}, "result": result}, ensure_ascii=False)
         self._json(
@@ -77,7 +79,23 @@ class SyntheticModel(BaseHTTPRequestHandler):
         )
 
     @staticmethod
-    def final_payload(task):
+    def final_payload(task, observations=None):
+        if task == "plan":
+            if SyntheticModel.mode == "bad_plan":
+                return {"assignments": [], "note": "非法空规划"}
+            snapshot = next((item["result"] for item in (observations or []) if item["tool"] == "read_job"), {})
+            roles = snapshot.get("roles", {})
+            specs = snapshot.get("task_specs", [])
+            assignments = []
+            for spec in specs:
+                candidates = [name for name, skills in roles.items() if spec["skill"] in skills]
+                if not candidates:
+                    continue
+                owner = candidates[-1] if SyntheticModel.plan_choice == "second" else candidates[0]
+                assignments.append(
+                    {"task": spec["name"], "owner": owner, "reason": f"合成规划选择 {owner}"}
+                )
+            return {"assignments": assignments, "note": f"合成模型规划 {SyntheticModel.plan_choice}"}
         if task == "judge":
             return {"verdict": "review", "reason": "仍有未合并任务", "evidence": ["a"]}
         if task == "explain":
@@ -129,6 +147,7 @@ class AITest(unittest.TestCase):
         self.job = self.store.save(domain.KIND, self.payload, domain.create(self.payload))
         SyntheticModel.calls = 0
         SyntheticModel.mode = "ok"
+        SyntheticModel.plan_choice = "first"
         SyntheticModel.actions = []
         SyntheticModel.requests = []
         SyntheticModel.paths = []
@@ -358,6 +377,8 @@ class AITest(unittest.TestCase):
         )
 
     def test_two_observations_choose_different_next_action(self):
+        confirmed = domain.manual_route(self.job["result"])
+        self.job = self.store.update_result(self.job["id"], confirmed)
         merged = domain.act(
             self.job,
             "merge",
@@ -438,6 +459,8 @@ class AITest(unittest.TestCase):
 
     def test_task_change_invalidates_confirmation_without_sending(self):
         pending = ai.preview(self.store, self.job, "judge")
+        confirmed = domain.manual_route(self.job["result"])
+        self.job = self.store.update_result(self.job["id"], confirmed)
         changed = domain.act(self.job, "merge", {"note": "a=done"})
         self.store.update_result(self.job["id"], changed)
         with self.assertRaises(ValueError):
@@ -480,6 +503,79 @@ class AITest(unittest.TestCase):
             ai.confirm(self.store, outcome["pending"])
         self.assertEqual(self.store.get_pending(outcome["pending"]["id"])["status"], "failed")
         self.assertEqual(SyntheticModel.calls, 4)
+
+    def test_plan_is_model_core_path_and_updates_job_atomically(self):
+        pending = ai.preview(self.store, self.job, "plan")
+        run = self.drive(pending)
+        self.assertEqual(run["capability"], "plan")
+        self.assertEqual(run["provider"], "byok")
+        job = self.store.get(self.job["id"])
+        self.assertEqual(job["result"]["plan_source"], "model")
+        self.assertTrue(job["result"]["authoritative"])
+        self.assertEqual(job["result"]["status"], "routed")
+        self.assertEqual([item["owner"] for item in job["result"]["assignments"]], ["r", "w"])
+        self.assertEqual(SyntheticModel.calls, 2)
+        self.assertEqual([item["tool"] for item in run["output"]["_meta"]["tool_trace"]], ["read_job"])
+
+    def test_two_model_plans_produce_different_owners(self):
+        payload = {"goal": "冲突裁决", "roles": "r: search\nw: search", "tasks": "a | search\nb | search"}
+        first_job = self.store.save(domain.KIND, payload, domain.create(payload))
+        SyntheticModel.plan_choice = "first"
+        first = self.drive(ai.preview(self.store, first_job, "plan"))
+        second_job = self.store.save(domain.KIND, payload, domain.create(payload))
+        SyntheticModel.plan_choice = "second"
+        second = self.drive(ai.preview(self.store, second_job, "plan"))
+        first_result = self.store.get(first_job["id"])["result"]
+        second_result = self.store.get(second_job["id"])["result"]
+        self.assertEqual([item["owner"] for item in first_result["assignments"]], ["r", "r"])
+        self.assertEqual([item["owner"] for item in second_result["assignments"]], ["w", "w"])
+        self.assertNotEqual(first["output"]["assignments"], second["output"]["assignments"])
+        self.assertEqual(first_result["plan_source"], "model")
+        self.assertEqual(second_result["plan_source"], "model")
+
+    def test_invalid_plan_keeps_draft_and_saves_no_run(self):
+        SyntheticModel.mode = "bad_plan"
+        pending = ai.preview(self.store, self.job, "plan")
+        first = ai.confirm(self.store, pending["pending"])
+        with self.assertRaises(ai.AIError):
+            ai.confirm(self.store, first["pending"])
+        self.assertEqual(self.store.get_pending(first["pending"]["id"])["status"], "failed")
+        job = self.store.get(self.job["id"])
+        self.assertEqual(job["result"]["status"], "draft")
+        self.assertEqual(job["result"]["plan_source"], "local-draft")
+        self.assertEqual(self.store.list_runs(self.job["id"]), [])
+
+    def test_plan_unavailable_without_model(self):
+        self.store.save_settings(
+            {"mode": "local", "base_url": self.base, "model_name": "no-model"},
+            api_key="",
+        )
+        with self.assertRaises(ai.AIError):
+            ai.preview(self.store, self.job, "plan")
+        self.assertEqual(SyntheticModel.calls, 0)
+        self.assertEqual(self.store.get(self.job["id"])["result"]["status"], "draft")
+
+    def test_plan_write_interruption_rolls_back_record_and_run(self):
+        pending = ai.preview(self.store, self.job, "plan")
+        first = ai.confirm(self.store, pending["pending"])
+        with self.store._db() as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_plan_record BEFORE UPDATE ON records "
+                "BEGIN SELECT RAISE(ABORT, 'plan write interrupted'); END"
+            )
+            conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            ai.confirm(self.store, first["pending"])
+        job = self.store.get(self.job["id"])
+        self.assertEqual(job["result"]["status"], "draft")
+        self.assertEqual(job["result"]["plan_source"], "local-draft")
+        self.assertEqual(self.store.list_runs(self.job["id"]), [])
+        with self.store._db() as conn:
+            conn.execute("DROP TRIGGER fail_plan_record")
+            conn.commit()
+        retry = self.drive(ai.preview(self.store, job, "plan"))
+        self.assertEqual(retry["capability"], "plan")
+        self.assertEqual(self.store.get(self.job["id"])["result"]["plan_source"], "model")
 
     def test_redirect_is_refused(self):
         SyntheticModel.mode = "redirect"

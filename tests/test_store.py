@@ -11,7 +11,7 @@ from app.store import Store
 
 def _job(store, goal="竞品分析"):
     payload = {"goal": goal, "roles": "r: search\nw: write", "tasks": "a | search\nb | write"}
-    return store.save(domain.KIND, payload, domain.create(payload))
+    return store.save(domain.KIND, payload, domain.manual_route(domain.create(payload)))
 
 
 def _pending(store, job_id, ttl=600):
