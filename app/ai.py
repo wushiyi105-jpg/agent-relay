@@ -355,7 +355,10 @@ def confirm(store: StorePort, pending: dict[str, Any], model_port: ModelPort | N
             if not any(item.get("action") == "read_job" for item in trace):
                 raise AIError("模型未读取任务快照就尝试结束，已拒绝")
             if pending["capability"] == "plan":
-                applied = domain.apply_plan(job["result"], step_data["result"])
+                try:
+                    applied = domain.apply_plan(job["result"], step_data["result"])
+                except (TypeError, ValueError) as exc:
+                    raise AIError(str(exc)) from exc
                 output = {
                     "assignments": applied["assignments"],
                     "unassigned": applied["unassigned"],

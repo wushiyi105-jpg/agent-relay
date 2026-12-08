@@ -221,6 +221,7 @@ def keyboard_flow(page, base: str, out: Path, manifest: list[dict]) -> dict:
     snap_current(page, "/jobs/new", "16-keyboard-new-form-1280.png", out, manifest)
     submit = tab_until(page, lambda item: item["text"] == "创建并进入模型规划", "创建按钮")
     page.keyboard.press("Enter")
+    page.wait_for_url(re.compile(r".*/(?:ai/pending|jobs)/[a-f0-9]{12}"), timeout=10000)
     page.wait_for_load_state("networkidle")
     plan_info = None
     pending = re.search(r"/ai/pending/([a-f0-9]{12})", page.url)
@@ -229,7 +230,6 @@ def keyboard_flow(page, base: str, out: Path, manifest: list[dict]) -> dict:
         job_id = plan_info["job_id"]
         page.goto(base + f"/jobs/{job_id}", wait_until="networkidle")
     else:
-        page.wait_for_url(re.compile(r".*/jobs/[a-f0-9]{12}"), timeout=5000)
         job_id = page.url.rsplit("/", 1)[-1]
     snap_current(page, f"/jobs/{job_id}", "17-keyboard-job-detail-1280.png", out, manifest)
 
